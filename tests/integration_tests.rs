@@ -810,7 +810,12 @@ fn test_ui_freeze_power_switch_and_win32k_lock_causes() {
         .iter()
         .find(|e| e.kind == "ui_freeze")
         .expect("freeze recorded");
-    assert_eq!(ev.details["cause"], json!("power_source_change"), "{}", ev.title);
+    assert_eq!(
+        ev.details["cause"],
+        json!("power_source_change"),
+        "{}",
+        ev.title
+    );
     assert!(ev.title.contains("3 times"), "{}", ev.title);
     assert!(ev.title.contains("flickering"), "{}", ev.title);
 

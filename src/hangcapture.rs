@@ -1234,8 +1234,7 @@ pub fn is_message_wait_frame(f: &Frame) -> bool {
 /// `true` if the frame is a win32k system call stub (`win32u!NtUser*` / `NtGdi*`).
 pub fn is_win32k_call_frame(f: &Frame) -> bool {
     f.module.eq_ignore_ascii_case("win32u.dll")
-        && f
-            .symbol
+        && f.symbol
             .as_deref()
             .is_none_or(|s| s.starts_with("NtUser") || s.starts_with("NtGdi"))
 }
@@ -1862,7 +1861,9 @@ mod tests {
         );
         let lines = render_lines(&json!({ "lock_census": c }));
         assert!(
-            lines.iter().any(|l| l.contains("possible lock holder): csrss.exe tid 5 140 ms Running")),
+            lines
+                .iter()
+                .any(|l| l.contains("possible lock holder): csrss.exe tid 5 140 ms Running")),
             "{:?}",
             lines
         );
@@ -1873,7 +1874,11 @@ mod tests {
         let snap = system_snapshot().expect("snapshot");
         let me = unsafe { GetCurrentProcessId() };
         let mine = snap.names.get(&me).cloned().unwrap_or_default();
-        assert!(mine.to_ascii_lowercase().ends_with(".exe"), "own name {:?}", mine);
+        assert!(
+            mine.to_ascii_lowercase().ends_with(".exe"),
+            "own name {:?}",
+            mine
+        );
         let my_tid = unsafe { GetCurrentThreadId() };
         assert_eq!(snap.threads.get(&my_tid).map(|t| t.pid), Some(me));
         assert!(snap.threads.len() > 100);
