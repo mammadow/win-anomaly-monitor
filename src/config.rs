@@ -39,6 +39,7 @@ pub struct MonitorConfig {
     pub memory_sustain_sec: f64,
     pub gpu_temp_warn_c: f64,
     pub gpu_temp_crit_c: f64,
+    pub gpu_throttle_min_temp_c: f64,
     pub gpu_temp_sustain_sec: f64,
     pub gpu_battery_wake_sustain_sec: f64,
     pub disk_free_warn_gb: f64,
@@ -53,6 +54,8 @@ pub struct MonitorConfig {
     pub ui_stall_warn_ms: f64,
     pub ui_freeze_sustain_sec: f64,
     pub ui_severe_freeze_sec: f64,
+    /// Snapshot wait chain + call stack of a frozen foreground/taskbar thread mid-stall.
+    pub ui_hang_capture: bool,
     pub dpc_storm_pct: f64,
 
     // Process behavior detectors
@@ -110,6 +113,7 @@ impl Default for MonitorConfig {
             memory_sustain_sec: 60.0,
             gpu_temp_warn_c: 85.0,
             gpu_temp_crit_c: 92.0,
+            gpu_throttle_min_temp_c: 70.0,
             gpu_temp_sustain_sec: 30.0,
             gpu_battery_wake_sustain_sec: 180.0,
             disk_free_warn_gb: 15.0,
@@ -122,6 +126,7 @@ impl Default for MonitorConfig {
             ui_stall_warn_ms: 500.0,
             ui_freeze_sustain_sec: 1.0,
             ui_severe_freeze_sec: 5.0,
+            ui_hang_capture: true,
             dpc_storm_pct: 15.0,
             cmdline_attribution: true,
             background_cpu_cores: 1.5,
@@ -194,6 +199,9 @@ impl MonitorConfig {
         }
         if self.gpu_temp_crit_c <= self.gpu_temp_warn_c {
             bad.push("gpu_temp_crit_c must be > gpu_temp_warn_c".to_string());
+        }
+        if !(0.0..=125.0).contains(&self.gpu_throttle_min_temp_c) {
+            bad.push("gpu_throttle_min_temp_c must be in [0, 125]".to_string());
         }
         if self.disk_free_crit_gb >= self.disk_free_warn_gb {
             bad.push("disk_free_crit_gb must be < disk_free_warn_gb".to_string());
@@ -327,7 +335,6 @@ fn flatten_and_normalize_toml(value: toml::Value) -> toml::map::Map<String, toml
             | "ml_cooldown_min"
             | "ml_mature_hours"
             | "low_disk_free_percent"
-            | "gpu_throttle_min_temp_c"
             | "upload_burst_mb"
             | "upload_burst_sec"
             | "openai_api_key"
@@ -364,6 +371,7 @@ fn known_fields() -> HashSet<&'static str> {
         "memory_sustain_sec",
         "gpu_temp_warn_c",
         "gpu_temp_crit_c",
+        "gpu_throttle_min_temp_c",
         "gpu_temp_sustain_sec",
         "gpu_battery_wake_sustain_sec",
         "disk_free_warn_gb",
@@ -376,6 +384,7 @@ fn known_fields() -> HashSet<&'static str> {
         "ui_stall_warn_ms",
         "ui_freeze_sustain_sec",
         "ui_severe_freeze_sec",
+        "ui_hang_capture",
         "dpc_storm_pct",
         "cmdline_attribution",
         "background_cpu_cores",

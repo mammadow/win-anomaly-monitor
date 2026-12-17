@@ -454,6 +454,14 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 "gpu_compositor_stall" => {
                     actions.push("Check GPU driver stability or press Win+Ctrl+Shift+B to reset the display driver if DWM stalls recur.".to_string());
                 }
+                "win32k_lock" => {
+                    actions.push("This app was a victim: another thread held the window manager's global (win32k) lock. Check `hang_capture.lock_census` — `kernel_busy` names threads that were executing in the kernel during the stall (likeliest holders), `lock_waiters` the other apps frozen with it.".to_string());
+                    actions.push("Typical holders are display reconfiguration (refresh-rate/mode changes, hybrid-GPU switches), power-plan switches, and apps that poll display/monitor settings; compare the stall time against charger plug/unplug and dGPU wake events.".to_string());
+                }
+                "power_source_change" => {
+                    actions.push("The stall coincided with an AC/battery switch. If you did not plug or unplug the charger, reseat the cable or try another charger/port: a flickering connection repeats the power-plan switch every time.".to_string());
+                    actions.push("If the panel changes refresh rate on battery (Settings → Display → Advanced display → Dynamic refresh rate, or the GPU control panel), keeping one rate avoids a display mode change on every switch.".to_string());
+                }
                 _ => {
                     actions.push(format!(
                         "If `{}` freezes repeatedly, check its extensions/plugins or add it to `ignore_processes` in `config.toml` if expected during heavy loads.",
@@ -474,7 +482,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 let drv_list: Vec<&str> = drivers.iter().filter_map(|v| v.as_str()).collect();
                 if !drv_list.is_empty() {
                     evidence.push(format!(
-                        "Loaded non-inbox kernel drivers (`.sys`): {}.",
+                        "Loaded non-inbox kernel drivers: {}.",
                         drv_list.join(", ")
                     ));
                 }
@@ -517,14 +525,40 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 }
             }
             let peak = detail_f64(d, &["peak_pct"]).unwrap_or_else(|| ram.max(commit));
+            let ram_peak = samples["ram_pct"]["max"]
+                .as_f64()
+                .map(|v| v.max(ram))
+                .unwrap_or(ram);
+            let commit_peak = samples["commit_pct"]["max"]
+                .as_f64()
+                .map(|v| v.max(commit))
+                .unwrap_or_else(|| {
+                    if commit > ram {
+                        peak.max(commit)
+                    } else {
+                        commit
+                    }
+                });
             let hf = detail_f64(d, &["peak_hard_faults_ps"])
                 .or_else(|| samples["hard_faults_ps"]["max"].as_f64())
                 .unwrap_or(0.0);
+            let commit_bound = commit_peak >= 90.0 && ram_peak < 80.0;
             root_cause.push(format!(
                 "System physical RAM ({:.1}%) or virtual commit charge ({:.1}%, peak {:.1}%) crossed safety thresholds for {}.",
                 ram, commit, peak, fmt_duration(dur)
             ));
-            if hf >= 50.0 {
+            if commit_bound {
+                root_cause.push(
+                    "Commit-limit starvation detected: virtual commit approached 100% while physical RAM still had free headroom (typically caused by a small initial Windows pagefile under heavy virtual reservations)."
+                        .to_string(),
+                );
+                if hf >= 50.0 {
+                    root_cause.push(format!(
+                        "Elevated disk-backed hard page faults observed ({:.0}/s, combining memory-mapped file reads and paging).",
+                        hf
+                    ));
+                }
+            } else if hf >= 50.0 {
                 root_cause.push(format!(
                     "Swap thrashing confirmed: system experienced {:.0} hard page faults/sec while paging memory to/from disk.",
                     hf
@@ -557,7 +591,14 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 "Close or cap worker counts for the largest memory consumers listed above."
                     .to_string(),
             );
-            actions.push("Ensure Windows pagefile is system-managed on a fast NVMe drive with at least 15 GB free space.".to_string());
+            if commit_bound {
+                actions.push(
+                    "Increase the Windows pagefile initial/max size (e.g. 16384–32768 MB on your NVMe C: drive) so Commit Limit does not starve while physical RAM is free."
+                        .to_string(),
+                );
+            } else {
+                actions.push("Ensure Windows pagefile is system-managed on a fast NVMe drive with at least 15 GB free space.".to_string());
+            }
         }
         "anomaly" => {
             let score = d["peak_score"].as_f64().unwrap_or(0.0);

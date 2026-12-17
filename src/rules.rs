@@ -109,6 +109,18 @@ impl AnomalyEpisodes {
         self.gap = 0;
     }
 
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        if let Some(mut ev) = self.open_ev.take() {
+            let close_ts = ts.max(ev.ts_start);
+            let (sev, title, details) = self.describe(ctx, ev.ts_start, close_ts);
+            ctx.with_events(|es| {
+                es.close(&mut ev, close_ts, Some(&title), Some(&sev), Some(details))
+            });
+            self.last_closed = Some(ev);
+        }
+        self.reset();
+    }
+
     pub fn on_window(
         &mut self,
         ctx: &mut impl MonitorContext,
@@ -291,6 +303,7 @@ struct SustainedState {
     open_ev: Option<Event>,
     peak: f64,
     last_closed: Option<Event>,
+    last_closed_peak: f64,
 }
 
 impl SustainedState {
@@ -298,6 +311,24 @@ impl SustainedState {
 
     fn reset(&mut self) {
         self.since = None;
+    }
+
+    fn will_reopen(&self, since: f64) -> bool {
+        self.last_closed
+            .as_ref()
+            .map(|prev| since - prev.ts_end <= Self::REPEAT_MERGE_SEC)
+            .unwrap_or(false)
+    }
+
+    fn effective_start(&self, since: f64) -> f64 {
+        if self.will_reopen(since) {
+            self.last_closed
+                .as_ref()
+                .map(|prev| prev.ts_start)
+                .unwrap_or(since)
+        } else {
+            since
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,6 +367,18 @@ impl SustainedState {
     ) {
         if let Some(mut ev) = self.open_ev.take() {
             ctx.with_events(|es| es.close(&mut ev, now, Some(title), Some(sev), Some(details)));
+            self.last_closed_peak = self.peak;
+            self.last_closed = Some(ev);
+        }
+        self.since = None;
+        self.peak = 0.0;
+    }
+
+    fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        if let Some(mut ev) = self.open_ev.take() {
+            let close_ts = ts.max(ev.ts_start);
+            ctx.with_events(|es| es.close(&mut ev, close_ts, None, None, None));
+            self.last_closed_peak = self.peak;
             self.last_closed = Some(ev);
         }
         self.since = None;
@@ -349,11 +392,18 @@ impl SustainedState {
 pub struct MemoryPressure {
     state: SustainedState,
     peak_hard_faults_ps: f64,
+    last_closed_peak_hf: f64,
 }
 
 impl MemoryPressure {
     pub fn reset(&mut self) {
         self.state.reset();
+    }
+
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        self.last_closed_peak_hf = self.peak_hard_faults_ps;
+        self.state.close_open(ctx, ts);
+        self.peak_hard_faults_ps = 0.0;
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
@@ -374,7 +424,13 @@ impl MemoryPressure {
             self.peak_hard_faults_ps = self.peak_hard_faults_ps.max(hf);
 
             if self.state.open_ev.is_none() && now - since >= sustain {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+                if self.state.will_reopen(since) {
+                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
+                    self.peak_hard_faults_ps =
+                        self.peak_hard_faults_ps.max(self.last_closed_peak_hf);
+                }
+                let eff_start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 self.state.open_or_reopen(
                     ctx,
                     "memory_pressure",
@@ -384,8 +440,8 @@ impl MemoryPressure {
                     now,
                     details,
                 );
-            } else if self.state.open_ev.is_some() {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
                         es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
@@ -396,6 +452,7 @@ impl MemoryPressure {
             if let Some(ref ev) = self.state.open_ev {
                 let since = ev.ts_start;
                 let (sev, title, details) = self.describe(ctx, s, since, now);
+                self.last_closed_peak_hf = self.peak_hard_faults_ps;
                 self.state.close_episode(ctx, now, &title, &sev, details);
                 self.peak_hard_faults_ps = 0.0;
             } else {
@@ -437,7 +494,17 @@ impl MemoryPressure {
         } else {
             "warning"
         };
-        let swap_tag = if self.peak_hard_faults_ps >= 50.0 {
+        let commit_bound = commit >= ctx.cfg().commit_high_pct && ram < 80.0;
+        let swap_tag = if commit_bound {
+            if self.peak_hard_faults_ps >= 50.0 {
+                format!(
+                    " [commit limit near exhaustion; {:.0} hard faults/s]",
+                    self.peak_hard_faults_ps
+                )
+            } else {
+                " [commit limit near exhaustion]".to_string()
+            }
+        } else if self.peak_hard_faults_ps >= 50.0 {
             format!(
                 " [swap thrashing: {:.0} hard faults/s]",
                 self.peak_hard_faults_ps
@@ -475,6 +542,10 @@ impl MemoryPressure {
 #[derive(Default)]
 pub struct GpuThermal {
     state: SustainedState,
+    peak_power_w: f64,
+    peak_clock_mhz: f64,
+    last_closed_peak_power_w: f64,
+    last_closed_peak_clock_mhz: f64,
 }
 
 impl GpuThermal {
@@ -482,12 +553,22 @@ impl GpuThermal {
         self.state.reset();
     }
 
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        self.last_closed_peak_power_w = self.peak_power_w;
+        self.last_closed_peak_clock_mhz = self.peak_clock_mhz;
+        self.state.close_open(ctx, ts);
+        self.peak_power_w = 0.0;
+        self.peak_clock_mhz = 0.0;
+    }
+
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
         let awake = get_metric_or(s, "gpu_awake", 0.0) >= 0.5;
         let t = get_metric(s, "gpu_temp_c");
         let throttle = get_metric_or(s, "gpu_throttle", 0.0) as u64;
-        // HW slowdown (0x08) | SW thermal (0x20) | HW thermal (0x40), guarded against idle 32-52C driver quirks
-        let thermal_throttle = awake && t.is_finite() && t >= 65.0 && (throttle & 0x68) != 0;
+        // SW thermal (0x20) | HW thermal (0x40) only — exclude 0x08 (HwSlowdown) which also
+        // fires for laptop power-brake / Dynamic Boost well below thermal limits.
+        let min_thr_c = ctx.cfg().gpu_throttle_min_temp_c;
+        let thermal_throttle = awake && t.is_finite() && t >= min_thr_c && (throttle & 0x60) != 0;
         let warn_c = ctx.cfg().gpu_temp_warn_c;
         let sustain = ctx.cfg().gpu_temp_sustain_sec;
         let active = thermal_throttle || (t.is_finite() && t >= warn_c);
@@ -495,13 +576,33 @@ impl GpuThermal {
 
         if active {
             let since = *self.state.since.get_or_insert(now);
-            self.state.peak = self.state.peak.max(t);
+            if t.is_finite() && t >= self.state.peak {
+                self.state.peak = t;
+                let pwr = get_metric(s, "gpu_power_w");
+                if pwr.is_finite() {
+                    self.peak_power_w = pwr;
+                }
+                let clk = get_metric(s, "gpu_clock_mhz");
+                if clk.is_finite() {
+                    self.peak_clock_mhz = clk;
+                }
+            }
             if self.state.open_ev.is_none() && now - since >= sustain {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+                if self.state.will_reopen(since) && self.state.last_closed_peak >= self.state.peak {
+                    self.state.peak = self.state.last_closed_peak;
+                    if self.last_closed_peak_power_w > 0.0 {
+                        self.peak_power_w = self.last_closed_peak_power_w;
+                    }
+                    if self.last_closed_peak_clock_mhz > 0.0 {
+                        self.peak_clock_mhz = self.last_closed_peak_clock_mhz;
+                    }
+                }
+                let eff_start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 self.state
                     .open_or_reopen(ctx, "gpu_thermal", &sev, &title, since, now, details);
-            } else if self.state.open_ev.is_some() {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
                         es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
@@ -512,10 +613,16 @@ impl GpuThermal {
             if let Some(ref ev) = self.state.open_ev {
                 let since = ev.ts_start;
                 let (sev, title, details) = self.describe(ctx, s, since, now);
+                self.last_closed_peak_power_w = self.peak_power_w;
+                self.last_closed_peak_clock_mhz = self.peak_clock_mhz;
                 self.state.close_episode(ctx, now, &title, &sev, details);
+                self.peak_power_w = 0.0;
+                self.peak_clock_mhz = 0.0;
             } else {
                 self.state.since = None;
                 self.state.peak = 0.0;
+                self.peak_power_w = 0.0;
+                self.peak_clock_mhz = 0.0;
             }
         }
     }
@@ -548,8 +655,16 @@ impl GpuThermal {
         } else {
             format!(" — GPU clients: {}", clients.join(", "))
         };
-        let pwr = get_metric_or(s, "gpu_power_w", 0.0);
-        let clk = get_metric_or(s, "gpu_clock_mhz", 0.0);
+        let pwr = if self.peak_power_w > 0.0 {
+            self.peak_power_w
+        } else {
+            get_metric_or(s, "gpu_power_w", 0.0)
+        };
+        let clk = if self.peak_clock_mhz > 0.0 {
+            self.peak_clock_mhz
+        } else {
+            get_metric_or(s, "gpu_clock_mhz", 0.0)
+        };
         let title = format!(
             "GPU hot ({}): peak {:.0}°C @ {:.0} W, {:.0} MHz{}",
             fmt_duration(ts_end - ts_start),
@@ -580,6 +695,10 @@ impl GpuAwakeOnBattery {
         self.state.reset();
     }
 
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        self.state.close_open(ctx, ts);
+    }
+
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
         let on_ac = get_metric_or(s, "on_ac", 1.0) >= 0.5;
         let gpu_awake = get_metric_or(s, "gpu_awake", 0.0) >= 0.5;
@@ -594,7 +713,11 @@ impl GpuAwakeOnBattery {
             let since = *self.state.since.get_or_insert(now);
             self.state.peak = self.state.peak.max(gpu_pwr);
             if self.state.open_ev.is_none() && now - since >= sustain {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+                if self.state.will_reopen(since) {
+                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
+                }
+                let eff_start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 self.state.open_or_reopen(
                     ctx,
                     "gpu_battery_drain",
@@ -604,8 +727,8 @@ impl GpuAwakeOnBattery {
                     now,
                     details,
                 );
-            } else if self.state.open_ev.is_some() {
-                let (sev, title, details) = self.describe(ctx, s, since, now);
+            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
                         es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
@@ -736,6 +859,12 @@ impl UploadBurst {
         self.last_ts = None;
     }
 
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        self.state.close_open(ctx, ts);
+        self.sent_bytes = 0.0;
+        self.last_ts = None;
+    }
+
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
         let dt = self
             .last_ts
@@ -752,11 +881,15 @@ impl UploadBurst {
             let since = *self.state.since.get_or_insert(now);
             self.state.peak = self.state.peak.max(rate);
             if self.state.open_ev.is_none() && now - since >= sustain {
-                let (sev, title, details) = self.describe(ctx, since, now);
+                if self.state.will_reopen(since) {
+                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
+                }
+                let eff_start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(ctx, eff_start, now);
                 self.state
                     .open_or_reopen(ctx, "upload_burst", &sev, &title, since, now, details);
-            } else if self.state.open_ev.is_some() {
-                let (sev, title, details) = self.describe(ctx, since, now);
+            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(ctx, eff_start, now);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
                         es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
@@ -808,6 +941,7 @@ pub struct UiFreeze {
     dpc_since: Option<f64>,
     dpc_peak: f64,
     dpc_ev: Option<Event>,
+    dpc_grace_until: f64,
 }
 
 impl Default for UiFreeze {
@@ -827,12 +961,33 @@ impl UiFreeze {
             dpc_since: None,
             dpc_peak: 0.0,
             dpc_ev: None,
+            dpc_grace_until: 0.0,
         }
+    }
+
+    /// Suppress transient DPC/ISR interrupt bursts until `until_ts` (e.g. after S0ix resume).
+    pub fn set_resume_grace(&mut self, until_ts: f64) {
+        self.dpc_grace_until = self.dpc_grace_until.max(until_ts);
+        self.dpc_since = None;
+        self.dpc_peak = 0.0;
     }
 
     pub fn reset(&mut self) {
         self.dpc_since = None;
         self.dpc_peak = 0.0;
+    }
+
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        for (_, mut ev) in self.open_ev.drain() {
+            let close_ts = ts.max(ev.ts_start);
+            ctx.with_events(|es| es.close(&mut ev, close_ts, None, None, None));
+        }
+        self.start_proc_cpu.clear();
+        if let Some(mut ev) = self.dpc_ev.take() {
+            let close_ts = ts.max(ev.ts_start);
+            ctx.with_events(|es| es.close(&mut ev, close_ts, None, None, None));
+        }
+        self.reset();
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
@@ -922,7 +1077,42 @@ impl UiFreeze {
         } else {
             "warning"
         };
-        let (cause_code, cause_text, metrics) = self.classify_cause(ctx, f);
+        let (mut cause_code, mut cause_text, metrics) = self.classify_cause(ctx, f);
+        let win32k_lock = f
+            .capture
+            .as_ref()
+            .and_then(|c| c.get("win32k_lock"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if win32k_lock
+            && matches!(
+                cause_code.as_str(),
+                "ui_thread_blocked_wait" | "ui_thread_blocked" | "unclassified"
+            )
+        {
+            // The app itself was fine: it was queued behind whoever held win32k's lock.
+            let census = f
+                .capture
+                .as_ref()
+                .and_then(|c| c.get("lock_census"))
+                .and_then(|c| crate::hangcapture::census_digest(c, f.pid))
+                .map(|d| format!(" ({})", d))
+                .unwrap_or_default();
+            cause_code = "win32k_lock".to_string();
+            cause_text = format!(
+                "window-manager (win32k) lock held by another thread, a system-wide stall rather than {}'s own code{}",
+                if f.process.is_empty() { "the app" } else { f.process.as_str() },
+                census
+            );
+        } else if let Some(head) = f
+            .capture
+            .as_ref()
+            .and_then(|c| c.get("headline"))
+            .and_then(|h| h.as_str())
+            .filter(|h| !h.is_empty())
+        {
+            cause_text = format!("{}; captured: {}", cause_text, head);
+        }
 
         let who = match f.source.as_str() {
             "taskbar" => "Windows shell (explorer.exe taskbar)".to_string(),
@@ -962,7 +1152,7 @@ impl UiFreeze {
             flag_str,
             cause_text
         );
-        let details = json!({
+        let mut details = json!({
             "source": f.source,
             "process": f.process,
             "pid": f.pid,
@@ -977,6 +1167,9 @@ impl UiFreeze {
             "cause_explanation": cause_text,
             "concurrent": metrics,
         });
+        if let Some(cap) = &f.capture {
+            details["hang_capture"] = cap.clone();
+        }
         (sev.to_string(), title, details)
     }
 
@@ -1038,7 +1231,41 @@ impl UiFreeze {
             "activity": act,
         });
 
+        // Plugging/unplugging the charger makes Windows switch power plans, broadcast to
+        // every window and possibly change the panel refresh rate, all under the window
+        // manager's lock. Look a little further back: that work lags the switch by seconds.
+        let ac_states: Vec<bool> = self
+            .recent_samples
+            .iter()
+            .filter(|s| {
+                let ts = get_metric_or(s, "ts", 0.0);
+                ts >= f.ts_start - 5.0 && ts <= f.ts_end + 1.0
+            })
+            .map(|s| get_metric(s, "on_ac"))
+            .filter(|v| v.is_finite())
+            .map(|v| v >= 0.5)
+            .collect();
+        let power_flips = ac_states.windows(2).filter(|w| w[0] != w[1]).count();
+
         let mut reasons: Vec<(String, String)> = Vec::new();
+        if power_flips > 0 {
+            reasons.push((
+                "power_source_change".to_string(),
+                format!(
+                    "power source switched between AC and battery {} at that moment (power-plan / display refresh change){}",
+                    if power_flips == 1 {
+                        "once".to_string()
+                    } else {
+                        format!("{} times", power_flips)
+                    },
+                    if power_flips >= 3 {
+                        " — the charger connection is flickering"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
         if dpc + isr >= ctx.cfg().dpc_storm_pct || dpc_core >= 50.0 {
             reasons.push((
                 "dpc_storm".to_string(),
@@ -1058,7 +1285,10 @@ impl UiFreeze {
                 ),
             ));
         }
-        if ram >= ctx.cfg().ram_high_pct || commit >= ctx.cfg().commit_high_pct || hf >= 150.0 {
+        let mem_pressure_paging = ram >= ctx.cfg().ram_high_pct
+            || commit >= ctx.cfg().commit_high_pct
+            || ((ram >= 75.0 || commit >= 75.0) && hf >= 150.0);
+        if mem_pressure_paging {
             let hogs = act
                 .get("top_memory")
                 .and_then(|v| v.as_array())
@@ -1195,6 +1425,11 @@ impl UiFreeze {
     }
 
     fn check_dpc_storm(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
+        if now < self.dpc_grace_until {
+            self.dpc_since = None;
+            self.dpc_peak = 0.0;
+            return;
+        }
         let dpc = get_metric_or(s, "dpc_pct", 0.0);
         let isr = get_metric_or(s, "isr_pct", 0.0);
         let core = get_metric_or(s, "dpc_max_core_pct", 0.0);
@@ -1412,6 +1647,13 @@ impl BackgroundCpu {
                 let details = json!({ "avg_cores": (avg * 100.0).round() / 100.0 });
                 ctx.with_events(|es| es.update(ev, now, Some(&title), None, Some(details), false));
             }
+        }
+    }
+
+    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        let keys: Vec<ProcKey> = self.open_ev.keys().copied().collect();
+        for k in keys {
+            self.close_key(ctx, k, ts, "system sleep");
         }
     }
 
@@ -1666,13 +1908,18 @@ impl Leaks {
         if !self.due("memory_leak", name, base_name, cur_val, now) {
             return;
         }
+        let actual_growth = (cur_val - y[0]).max(0.0);
         let (slope, r2, monotone) = trend(&t, &y);
-        let growth = slope * span_h;
-        if growth >= min_growth && r2 >= Self::MIN_R2 && monotone {
+        let ols_growth = slope * span_h;
+        if ols_growth >= min_growth
+            && actual_growth >= 0.75 * min_growth
+            && r2 >= Self::MIN_R2
+            && monotone
+        {
             let title = format!(
                 "{} memory growing steadily: +{:.0} MB in {:.1} h ({:.0} MB/h), now {:.0} MB",
                 name,
-                growth / 1_048_576.0,
+                actual_growth / 1_048_576.0,
                 span_h,
                 slope / 1_048_576.0,
                 cur_val / 1_048_576.0
@@ -1682,7 +1929,7 @@ impl Leaks {
                 "pid": key.0,
                 "create_time": key.1,
                 "private_mb": (cur_val / 1_048_576.0).round() as i64,
-                "growth_mb": (growth / 1_048_576.0).round() as i64,
+                "growth_mb": (actual_growth / 1_048_576.0).round() as i64,
                 "mb_per_hour": (slope / 1_048_576.0 * 10.0).round() / 10.0,
                 "r2": (r2 * 1000.0).round() / 1000.0,
                 "hours_observed": (span_h * 100.0).round() / 100.0,
@@ -1786,6 +2033,20 @@ impl RuleEngine {
         self.gpu_battery.reset();
         self.upload_burst.reset();
         self.ui_freeze.reset();
+    }
+
+    pub fn set_resume_grace(&mut self, until_ts: f64) {
+        self.ui_freeze.set_resume_grace(until_ts);
+    }
+
+    pub fn close_open_on_sleep(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        self.anomaly.close_open(ctx, ts);
+        self.mem_pressure.close_open(ctx, ts);
+        self.gpu_thermal.close_open(ctx, ts);
+        self.gpu_battery.close_open(ctx, ts);
+        self.upload_burst.close_open(ctx, ts);
+        self.ui_freeze.close_open(ctx, ts);
+        self.bg_cpu.close_open(ctx, ts);
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {

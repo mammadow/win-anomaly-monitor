@@ -40,7 +40,10 @@ const SC_MANAGER_ENUMERATE_SERVICE: DWORD = 0x0004;
 const SC_ENUM_PROCESS_INFO: u32 = 0;
 const SERVICE_WIN32: DWORD = 0x00000030;
 const SERVICE_ACTIVE: DWORD = 0x00000001;
+const SERVICE_KERNEL_DRIVER: DWORD = 0x0000_0001;
 const ERROR_MORE_DATA: DWORD = 234;
+const DESKTOP_READOBJECTS: DWORD = 0x0001;
+const MIB_IF_FILTER_INTERFACE: u8 = 0x02;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -383,6 +386,8 @@ extern "system" {
     ) -> isize;
     fn IsHungAppWindow(hWnd: HWND) -> BOOL;
     fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> BOOL;
+    fn OpenInputDesktop(dwFlags: DWORD, fInherit: BOOL, dwDesiredAccess: DWORD) -> HANDLE;
+    fn CloseDesktop(hDesktop: HANDLE) -> BOOL;
 }
 
 #[link(name = "dwmapi")]
@@ -944,7 +949,7 @@ pub fn system_perf_counters() -> Option<SystemPerfCounters> {
             Some(SystemPerfCounters {
                 io_read_bytes: info.IoReadTransferCount.max(0) as u64,
                 io_write_bytes: info.IoWriteTransferCount.max(0) as u64,
-                hard_page_faults: info.PageReadCount,
+                hard_page_faults: info.PageReadIoCount,
             })
         } else {
             None
@@ -988,8 +993,9 @@ pub fn network_octets() -> Option<(u64, u64)> {
         let mut sent: u64 = 0;
         let mut recv: u64 = 0;
         for row in rows {
-            // Skip software loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24)
-            if row.Type == 24 {
+            // Skip software loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24) and NDIS filter layers
+            // (FilterInterface bit 1 = 0x02) that duplicate the underlying NIC's byte counters.
+            if row.Type == 24 || (row.InterfaceAndOperStatusFlags & MIB_IF_FILTER_INTERFACE) != 0 {
                 continue;
             }
             sent = sent.wrapping_add(row.OutOctets);
@@ -1009,7 +1015,7 @@ pub fn harden_dll_search_order() -> bool {
 }
 
 /// Resolve the true OS System32 path via Win32 `GetSystemDirectoryW` without trusting env vars.
-fn system32_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn system32_dir() -> Option<std::path::PathBuf> {
     let mut buf = [0u16; 260];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
     if n > 0 && (n as usize) < buf.len() {
@@ -1160,6 +1166,34 @@ pub fn user_idle_seconds() -> f64 {
         let elapsed_ms = now_tick.wrapping_sub(lii.dwTime);
         (elapsed_ms as f64) / 1000.0
     }
+}
+
+/// Returns `true` if `name` is a Windows lock/logon screen executable.
+pub fn is_lock_screen_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case("lockapp.exe") || name.eq_ignore_ascii_case("logonui.exe")
+}
+
+/// Returns `true` when the active input desktop is inaccessible (Winlogon / UAC
+/// secure desktop / headless session) or the foreground window belongs to `LockApp.exe` / `LogonUI.exe`.
+pub fn is_session_locked_or_secure_desktop() -> bool {
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            return true;
+        }
+        let _ = CloseDesktop(hdesk);
+    }
+    if let Some(hwnd) = foreground_window() {
+        let (pid, _) = window_owner(hwnd);
+        if pid != 0 {
+            if let Some(name) = process_image_name(pid) {
+                if is_lock_screen_process(&name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Current foreground window handle (`None` if no window is active).
@@ -1497,8 +1531,420 @@ pub fn loaded_third_party_drivers() -> Vec<String> {
                 }
             }
         }
+        if notable.is_empty() {
+            return query_active_kernel_driver_services();
+        }
         notable
     }
+}
+
+/// Unelevated fallback for `loaded_third_party_drivers()` on Windows 11 builds where
+/// `EnumDeviceDrivers()` returns null base pointers: queries active `SERVICE_KERNEL_DRIVER`
+/// services via SCM (`OpenSCManagerW` + `EnumServicesStatusExW`) and filters inbox drivers.
+fn query_active_kernel_driver_services() -> Vec<String> {
+    let inbox: HashSet<&str> = [
+        "3ware",
+        "acpi",
+        "acpipagr",
+        "acpipmi",
+        "acpitime",
+        "adp80xx",
+        "afd",
+        "ahcache",
+        "amdk8",
+        "amdppm",
+        "appvstr",
+        "bam",
+        "basicdisplay",
+        "basicrender",
+        "bcmfn2",
+        "beep",
+        "bindflt",
+        "bowser",
+        "bthavrcptg",
+        "bthenum",
+        "bthhfenum",
+        "bthleenum",
+        "bthmini",
+        "bthmodem",
+        "bthpan",
+        "bthport",
+        "bthusb",
+        "buttonconverter",
+        "cad",
+        "cdfs",
+        "cdrom",
+        "cht4iscsi",
+        "cht4vbd",
+        "cimfs",
+        "circlass",
+        "cldflt",
+        "clfs",
+        "clipsp",
+        "cmbatt",
+        "cng",
+        "cnghwassist",
+        "compositebus",
+        "condrv",
+        "crashdmp",
+        "csc",
+        "dam",
+        "dfsc",
+        "disk",
+        "dmvsc",
+        "drmk",
+        "drmkaud",
+        "dxgkrnl",
+        "ebdrv",
+        "ehstorclass",
+        "ehstortcgdrv",
+        "errdev",
+        "exfat",
+        "fastfat",
+        "fdc",
+        "filecrypt",
+        "fileinfo",
+        "filetrace",
+        "flpydisk",
+        "fltmgr",
+        "fsdepends",
+        "fvevol",
+        "gencounter",
+        "genericusbfn",
+        "gpio_clx",
+        "gpioclx0101",
+        "gpuenergydrv",
+        "hdaudaddservice",
+        "hdaudbus",
+        "hidbatt",
+        "hidbth",
+        "hidi2c",
+        "hidinterrupt",
+        "hidirkbd",
+        "hidspi",
+        "hidusb",
+        "hp_samd",
+        "http",
+        "hvcrash",
+        "hvservice",
+        "hwnclx0101",
+        "i8042prt",
+        "intelide",
+        "intelpep",
+        "intelppm",
+        "iorate",
+        "ipfltdrv",
+        "ipmidrv",
+        "ipnat",
+        "ipt",
+        "isapnp",
+        "iscsiprt",
+        "itsas35i",
+        "kbdclass",
+        "kbdhid",
+        "kdnic",
+        "ksecdd",
+        "ksecpkg",
+        "ksthunk",
+        "lltdio",
+        "lsi_sas",
+        "lsi_sas2i",
+        "lsi_sas3i",
+        "lsi_sss",
+        "luafv",
+        "mausbhost",
+        "mausbip",
+        "megasas",
+        "megasas2i",
+        "megasas35i",
+        "megasr",
+        "microsoft_bluetooth_avrcptransport",
+        "mlx4_bus",
+        "mmcss",
+        "modem",
+        "monitor",
+        "mouclass",
+        "mouhid",
+        "mountmgr",
+        "mpsdrv",
+        "mrxsmb",
+        "mrxsmb20",
+        "msbridge",
+        "msfs",
+        "msgpiowin32",
+        "mshidkmdf",
+        "mshidumdf",
+        "msisadrv",
+        "mslldp",
+        "msquic",
+        "msrpc",
+        "mssmbios",
+        "mssecflt",
+        "mstape",
+        "mup",
+        "mvumis",
+        "nativewifip",
+        "ndis",
+        "ndiscap",
+        "ndisimplatform",
+        "ndistapi",
+        "ndisuio",
+        "ndisvirtualbus",
+        "ndiswan",
+        "ndiswanlegacy",
+        "ndproxy",
+        "ndu",
+        "netadaptercx",
+        "netbios",
+        "netbt",
+        "netvsc",
+        "npfs",
+        "npsvctrig",
+        "nsiproxy",
+        "ntfs",
+        "null",
+        "nvdimm",
+        "nvraid",
+        "nvstor",
+        "pacer",
+        "parport",
+        "partmgr",
+        "pci",
+        "pciide",
+        "pcmcia",
+        "pcw",
+        "pdc",
+        "peauth",
+        "percsas2i",
+        "percsas3i",
+        "pktmon",
+        "pmem",
+        "pnpmanager",
+        "portcls",
+        "processor",
+        "qwavedrv",
+        "rasacd",
+        "rasagilevpn",
+        "rasl2tp",
+        "raspppoe",
+        "raspptp",
+        "rassstp",
+        "rdbss",
+        "rdpbus",
+        "rdpdr",
+        "rdpvideominiport",
+        "rdyboost",
+        "refs",
+        "refsv1",
+        "rfcomm",
+        "rhproxy",
+        "rspndr",
+        "sbp2port",
+        "scfilter",
+        "scmbus",
+        "sdbus",
+        "sdfrd",
+        "sdstor",
+        "sercx",
+        "sercx2",
+        "serenum",
+        "serial",
+        "sermouse",
+        "sfloppy",
+        "sgrmagent",
+        "sisraid2",
+        "sisraid4",
+        "smartcard",
+        "smb",
+        "spaceport",
+        "spatialgraphfilter",
+        "spbcx",
+        "srv2",
+        "srvnet",
+        "stexstor",
+        "storahci",
+        "storflt",
+        "stornvme",
+        "storport",
+        "storqosflt",
+        "storufs",
+        "storvsc",
+        "swenum",
+        "synth3dvsc",
+        "tcpip",
+        "tcpip6",
+        "tcpipreg",
+        "tdx",
+        "terminpt",
+        "tpm",
+        "tsusbflt",
+        "tsusbhub",
+        "tunnel",
+        "uaspstor",
+        "ucm",
+        "ucmcx0101",
+        "ucmtcpcicx",
+        "ucmusbdevice",
+        "ucx01000",
+        "udecx",
+        "udfs",
+        "uefi",
+        "ufx01000",
+        "ufxchipidea",
+        "ufxsynopsys",
+        "umbus",
+        "umpass",
+        "urschipidea",
+        "urscx0101",
+        "urssynopsys",
+        "usbaudio",
+        "usbaudio2",
+        "usbccgp",
+        "usbcir",
+        "usbehci",
+        "usbhub",
+        "usbhub3",
+        "usbohci",
+        "usbprint",
+        "usbser",
+        "usbstor",
+        "usbuhci",
+        "usbvideo",
+        "usbxhci",
+        "vdrvroot",
+        "verifierext",
+        "vhdmp",
+        "vhf",
+        "vid",
+        "vmbus",
+        "vmbushid",
+        "vmgid",
+        "volmgr",
+        "volmgrx",
+        "volsnap",
+        "volume",
+        "vpci",
+        "vsmraid",
+        "vstxraid",
+        "vwifibus",
+        "vwififlt",
+        "vwifimp",
+        "wacompen",
+        "wanarp",
+        "wanarpv6",
+        "wcifs",
+        "wcnfs",
+        "wdboot",
+        "wdfilter",
+        "wdf01000",
+        "wdiwifi",
+        "wdnisdrv",
+        "werkernel",
+        "wfplwfs",
+        "wimfsf",
+        "wimmount",
+        "win32k",
+        "win32kbase",
+        "win32kfull",
+        "winhvr",
+        "winmad",
+        "winnat",
+        "winusb",
+        "winverbs",
+        "wmiacpi",
+        "wmilib",
+        "wof",
+        "wpdusb",
+        "wpprecorder",
+        "ws2ifsl",
+        "wudfpf",
+        "wudfrd",
+        "wudfwpdmtp",
+        "xboxgip",
+        "xinputhid",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut raw_names = Vec::new();
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
+        if scm.is_null() {
+            return raw_names;
+        }
+        let mut bytes_needed: DWORD = 0;
+        let mut count: DWORD = 0;
+        let mut resume: DWORD = 0;
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_KERNEL_DRIVER,
+            SERVICE_ACTIVE,
+            null_mut(),
+            0,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+            null(),
+        );
+        if GetLastError() == ERROR_MORE_DATA && bytes_needed > 0 && bytes_needed < 4 * 1024 * 1024 {
+            let mut buf = vec![0u8; bytes_needed as usize];
+            resume = 0;
+            let ok = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_KERNEL_DRIVER,
+                SERVICE_ACTIVE,
+                buf.as_mut_ptr(),
+                buf.len() as DWORD,
+                &mut bytes_needed,
+                &mut count,
+                &mut resume,
+                null(),
+            );
+            if ok != 0 && count > 0 {
+                let entries = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    count as usize,
+                );
+                for entry in entries {
+                    if !entry.lpServiceName.is_null() {
+                        let name = wide_ptr_to_string(entry.lpServiceName);
+                        if !name.is_empty() {
+                            raw_names.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+
+    let mut seen = HashSet::new();
+    let mut notable = Vec::new();
+    for name in raw_names {
+        let lower = name.to_ascii_lowercase();
+        if !inbox.contains(lower.as_str()) && seen.insert(lower) {
+            notable.push(name);
+        }
+    }
+
+    let is_priority = |s: &str| -> bool {
+        let l = s.to_ascii_lowercase();
+        [
+            "nv", "netw", "e2k", "rtk", "killer", "bd", "iastor", "intc", "igdk", "npcap", "ipf",
+            "acer", "radmin", "amdkmd", "amd",
+        ]
+        .iter()
+        .any(|p| l.contains(p))
+    };
+
+    notable.sort_by(|a, b| {
+        is_priority(b)
+            .cmp(&is_priority(a))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    notable
 }
 
 // ── Dynamic NVML Loader (Zero Hard Link Dependency) ──────────────────────

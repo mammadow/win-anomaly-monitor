@@ -1,21 +1,26 @@
 //! Comprehensive integration test suite for `resmon` v4.0 (pure Rust).
 
-use resmon::cli::{cmd_ask, cmd_diagnose, cmd_explain, cmd_report, cmd_reset, cmd_status};
+use resmon::cli::{
+    cmd_ask, cmd_diagnose, cmd_explain, cmd_notify, cmd_report, cmd_reset, cmd_status,
+};
 use resmon::config::{load_config, MonitorConfig};
 use resmon::detector::{fit_model, sq_dist, sq_dist_scalar, AnomalyModel, Trainer, K_NEIGHBOURS};
 use resmon::diagnostics::{
     ask_question, audit_system_health, build_event_context, explain_event, offline_explain_event,
 };
-use resmon::engine::InstanceLock;
+use resmon::engine::{detect_sleep_gap, InstanceLock, Monitor};
 use resmon::features::{
     fmt_bytes, fmt_feature, get_metric, to_matrix_row, MetricMap, WindowAggregator, ML_FEATURES,
     NUM_FEATURES,
 };
 use resmon::processes::{ProcStats, ProcessTracker};
 use resmon::replay::{replay, tune_grid, ReplayMonitor};
-use resmon::responsiveness::{ResponsivenessProbe, Stall, StallTracker};
+use resmon::responsiveness::{
+    should_record_compositor_stall, should_record_window_stall, ResponsivenessProbe, Stall,
+    StallTracker,
+};
 use resmon::rules::{
-    summarize_rates, trend, BackgroundCpu, GpuAwakeOnBattery, GpuThermal, LowDiskSpace,
+    summarize_rates, trend, BackgroundCpu, GpuAwakeOnBattery, GpuThermal, Leaks, LowDiskSpace,
     MemoryPressure, UiFreeze, UploadBurst,
 };
 use resmon::sampler::{unix_now, SystemSampler};
@@ -688,4 +693,497 @@ fn test_native_rust_avx2_ecoqos_nvml_and_throttle_benefits() {
     assert!(winapi::system_drive_free_gb().is_finite());
     // Must not fail or panic if GPU is asleep/present/absent after System32 hardening
     let _ = winapi::NvmlClient::try_new();
+}
+
+#[test]
+fn test_compositor_suppression_and_lock_screen() {
+    assert!(!should_record_compositor_stall(1050.0, 500.0, true, 0.0));
+    assert!(!should_record_compositor_stall(1050.0, 500.0, false, 65.0));
+    assert!(!should_record_compositor_stall(530.0, 500.0, false, 2.0));
+    assert!(should_record_compositor_stall(1050.0, 500.0, false, 2.0));
+
+    assert!(winapi::is_lock_screen_process("LockApp.exe"));
+    assert!(winapi::is_lock_screen_process("LogonUI.exe"));
+    assert!(!winapi::is_lock_screen_process("brave.exe"));
+}
+
+#[test]
+fn test_ui_freeze_no_false_memory_paging_at_low_ram() {
+    // Low RAM/commit with cold binary hard faults must NOT blame memory_paging
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    let mut uif = UiFreeze::new();
+    let mut s_low = make_sample(100.5, 15.0, 39.0);
+    s_low.insert("commit_pct".to_string(), 32.0);
+    s_low.insert("hard_faults_ps".to_string(), 900.0);
+    uif.on_sample(&mut mon, &s_low, 100.5);
+
+    let freeze_low = resmon::responsiveness::Freeze {
+        source: "foreground".to_string(),
+        ts_start: 100.0,
+        ts_end: 102.0,
+        max_latency_ms: 1700.0,
+        timed_out: false,
+        hung: false,
+        pid: 1234,
+        tid: 5678,
+        process: "ShellHost.exe".to_string(),
+        title: "Quick settings".to_string(),
+        hwnd: 0x1111,
+        pings: 2,
+        last_seen: 102.0,
+        capture: None,
+    };
+    uif.on_freezes(&mut mon, &[freeze_low], &[], 102.0);
+    let ev_low = mon
+        .events
+        .events
+        .iter()
+        .find(|e| e.kind == "ui_freeze")
+        .expect("low-RAM freeze recorded");
+    assert_ne!(ev_low.details["cause"], json!("memory_paging"));
+
+    // High RAM/commit with hard faults MUST classify as memory_paging
+    let mut mon2 = ReplayMonitor::new(MonitorConfig::default());
+    let mut uif2 = UiFreeze::new();
+    let mut s_hi = make_sample(200.5, 25.0, 80.0);
+    s_hi.insert("commit_pct".to_string(), 78.0);
+    s_hi.insert("hard_faults_ps".to_string(), 200.0);
+    uif2.on_sample(&mut mon2, &s_hi, 200.5);
+
+    let freeze_hi = resmon::responsiveness::Freeze {
+        source: "foreground".to_string(),
+        ts_start: 200.0,
+        ts_end: 202.0,
+        max_latency_ms: 1700.0,
+        timed_out: false,
+        hung: false,
+        pid: 1234,
+        tid: 5678,
+        process: "Code.exe".to_string(),
+        title: "Editor".to_string(),
+        hwnd: 0x2222,
+        pings: 2,
+        last_seen: 202.0,
+        capture: None,
+    };
+    uif2.on_freezes(&mut mon2, &[freeze_hi], &[], 202.0);
+    let ev_hi = mon2
+        .events
+        .events
+        .iter()
+        .find(|e| e.kind == "ui_freeze")
+        .expect("high-RAM freeze recorded");
+    assert_eq!(ev_hi.details["cause"], json!("memory_paging"));
+}
+
+#[test]
+fn test_ui_freeze_power_switch_and_win32k_lock_causes() {
+    let freeze = |ts: f64, capture: Option<serde_json::Value>| resmon::responsiveness::Freeze {
+        source: "taskbar".to_string(),
+        ts_start: ts,
+        ts_end: ts + 2.0,
+        max_latency_ms: 2400.0,
+        timed_out: true,
+        hung: false,
+        pid: 4321,
+        tid: 8765,
+        process: "explorer.exe".to_string(),
+        title: String::new(),
+        hwnd: 0x3333,
+        pings: 1,
+        last_seen: ts + 2.0,
+        capture,
+    };
+
+    // Charger flickering (AC → battery → AC → battery) just before the stall.
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    let mut uif = UiFreeze::new();
+    for (i, ac) in [1.0, 0.0, 1.0, 0.0, 0.0].iter().enumerate() {
+        let mut s = make_sample(96.0 + i as f64, 3.0, 40.0);
+        s.insert("on_ac".to_string(), *ac);
+        uif.on_sample(&mut mon, &s, 96.0 + i as f64);
+    }
+    uif.on_freezes(&mut mon, &[freeze(100.0, None)], &[], 102.0);
+    let ev = mon
+        .events
+        .events
+        .iter()
+        .find(|e| e.kind == "ui_freeze")
+        .expect("freeze recorded");
+    assert_eq!(ev.details["cause"], json!("power_source_change"), "{}", ev.title);
+    assert!(ev.title.contains("3 times"), "{}", ev.title);
+    assert!(ev.title.contains("flickering"), "{}", ev.title);
+
+    // Steady AC, but the capture shows the thread queued on win32k's lock with others.
+    let mut mon2 = ReplayMonitor::new(MonitorConfig::default());
+    let mut uif2 = UiFreeze::new();
+    uif2.on_sample(&mut mon2, &make_sample(200.5, 3.0, 40.0), 200.5);
+    let cap = json!({
+        "headline": "queued for the window-manager (win32k) lock in NtUserPeekMessage (via Explorer.EXE+0x8bf7e)",
+        "win32k_lock": true,
+        "lock_census": {
+            "interval_ms": 150.0,
+            "lock_waiter_threads": 4,
+            "lock_waiters": [
+                {"process": "explorer.exe", "pid": 4321, "threads": 1},
+                {"process": "claude.exe", "pid": 99, "threads": 3}
+            ],
+            "kernel_busy": [
+                {"process": "csrss.exe", "pid": 700, "tid": 812, "kernel_ms": 140.0, "state": "Running"}
+            ],
+            "other_lock_waits": []
+        }
+    });
+    uif2.on_freezes(&mut mon2, &[freeze(200.0, Some(cap))], &[], 202.0);
+    let ev2 = mon2
+        .events
+        .events
+        .iter()
+        .find(|e| e.kind == "ui_freeze")
+        .expect("freeze recorded");
+    assert_eq!(ev2.details["cause"], json!("win32k_lock"), "{}", ev2.title);
+    assert!(
+        ev2.title.contains(
+            "also stuck on it: claude.exe ×3; busy in kernel: csrss.exe tid 812 (140 ms)"
+        ),
+        "{}",
+        ev2.title
+    );
+    assert!(ev2.details["hang_capture"]["lock_census"].is_object());
+}
+
+#[test]
+fn test_gpu_thermal_hw_slowdown_filter_and_reopen_peak() {
+    let cfg = MonitorConfig {
+        gpu_temp_sustain_sec: 5.0,
+        ..MonitorConfig::default()
+    };
+    let mut mon = ReplayMonitor::new(cfg);
+    let mut gt = GpuThermal::default();
+
+    // HwSlowdown (0x08) at 71C must NOT trigger gpu_thermal
+    let mut pwr_brake = make_sample(100.0, 10.0, 50.0);
+    pwr_brake.insert("gpu_awake".to_string(), 1.0);
+    pwr_brake.insert("gpu_temp_c".to_string(), 71.0);
+    pwr_brake.insert("gpu_throttle".to_string(), 0x08 as f64);
+    gt.on_sample(&mut mon, &pwr_brake, 100.0);
+    gt.on_sample(&mut mon, &pwr_brake, 110.0);
+    assert!(mon.events.events.is_empty());
+
+    // Real thermal excursion to 87C @ 85W, then cooling to 80C @ 30W
+    let mut hot = make_sample(200.0, 20.0, 50.0);
+    hot.insert("gpu_awake".to_string(), 1.0);
+    hot.insert("gpu_temp_c".to_string(), 87.0);
+    hot.insert("gpu_power_w".to_string(), 85.0);
+    hot.insert("gpu_clock_mhz".to_string(), 2400.0);
+    gt.on_sample(&mut mon, &hot, 200.0);
+    gt.on_sample(&mut mon, &hot, 210.0);
+
+    let mut cool = make_sample(220.0, 10.0, 50.0);
+    cool.insert("gpu_awake".to_string(), 1.0);
+    cool.insert("gpu_temp_c".to_string(), 80.0);
+    cool.insert("gpu_power_w".to_string(), 30.0);
+    cool.insert("gpu_clock_mhz".to_string(), 1200.0);
+    gt.on_sample(&mut mon, &cool, 220.0);
+
+    assert_eq!(mon.events.events.len(), 1);
+    assert!(!mon.events.events[0].is_open);
+    assert_eq!(mon.events.events[0].details["peak_temp_c"], json!(87.0));
+    assert_eq!(mon.events.events[0].details["gpu_power_w"], json!(85.0));
+
+    // Reopen within 10 minutes at 85C @ 78W -> peak_temp_c must stay 87.0
+    let mut warm = make_sample(300.0, 20.0, 50.0);
+    warm.insert("gpu_awake".to_string(), 1.0);
+    warm.insert("gpu_temp_c".to_string(), 85.0);
+    warm.insert("gpu_power_w".to_string(), 78.0);
+    warm.insert("gpu_clock_mhz".to_string(), 2200.0);
+    gt.on_sample(&mut mon, &warm, 300.0);
+    gt.on_sample(&mut mon, &warm, 310.0);
+
+    assert_eq!(mon.events.events.len(), 1);
+    assert!(mon.events.events[0].is_open);
+    assert_eq!(mon.events.events[0].details["peak_temp_c"], json!(87.0));
+    assert_eq!(mon.events.events[0].details["gpu_power_w"], json!(85.0));
+}
+
+#[test]
+fn test_memory_leak_growth_consistent_with_current() {
+    let cfg = MonitorConfig {
+        leak_min_history_hours: 2.0,
+        leak_min_growth_mb: 500.0,
+        ..MonitorConfig::default()
+    };
+    let mut mon = ReplayMonitor::new(cfg);
+    let mut leaks = Leaks::default();
+
+    // Step-jump monotonic series over 2.0h (7200s) where OLS slope * span_h (~4634) > cur (3800)
+    let mib = 1_048_576u64;
+    let mem_mb: [u64; 10] = [200, 250, 300, 350, 400, 2800, 3400, 3600, 3750, 3800];
+    for (i, &mb) in mem_mb.iter().enumerate() {
+        let now = 1000.0 + (i as f64) * 800.0;
+        let stats = vec![ProcStats {
+            key: (9999, 55555),
+            name: "leaky.exe".to_string(),
+            base_name: "leaky.exe".to_string(),
+            cpu_cores: 0.1,
+            cpu_pct: 1.0,
+            read_bps: 0.0,
+            write_bps: 0.0,
+            other_bps: 0.0,
+            hard_faults_ps: 0.0,
+            private_bytes: mb * mib,
+            working_set: mb * mib,
+            threads: 4,
+            handles: 200,
+            foreground: false,
+        }];
+        leaks.on_sweep(&mut mon, &stats, now);
+    }
+
+    let ev = mon
+        .events
+        .events
+        .iter()
+        .find(|e| e.kind == "memory_leak")
+        .expect("memory_leak should trigger");
+    let growth = ev.details["growth_mb"].as_i64().unwrap();
+    let current = ev.details["private_mb"].as_i64().unwrap();
+    assert!(growth <= current, "growth={} > current={}", growth, current);
+    assert_eq!(growth, 3600);
+    assert_eq!(current, 3800);
+}
+
+#[test]
+fn test_storage_stale_open_events_and_schema_compat() {
+    let dir = temp_test_dir("storage_compat");
+    let db_path = dir.join("metrics.db");
+
+    {
+        let mut st = Storage::new(&db_path).unwrap();
+        let now = unix_now();
+        st.insert_event(
+            now - 20.0,
+            now - 10.0,
+            "ui_freeze",
+            "warning",
+            "stale 1",
+            &json!({}),
+        );
+        st.insert_event(
+            now - 15.0,
+            now - 5.0,
+            "gpu_battery_drain",
+            "warning",
+            "stale 2",
+            &json!({}),
+        );
+
+        assert_eq!(st.close_stale_open_events(), 2);
+        assert_eq!(st.close_stale_open_events(), 0);
+
+        let mut s = make_sample(now, 25.0, 48.0);
+        s.insert("battery_pct".to_string(), 82.5);
+        s.insert("battery_rate_w".to_string(), -12.4);
+        s.insert("cpu_mhz".to_string(), 2100.0);
+        s.insert("cpu_mhz_limit".to_string(), 2200.0);
+        s.insert("gpu_throttle".to_string(), 0.0);
+        st.add_sample(&s);
+        st.flush();
+
+        let rows = st.query_samples(now - 5.0, now + 5.0, 10);
+        assert_eq!(rows.len(), 1);
+        assert!((get_metric(&rows[0], "battery_pct") - 82.5).abs() < 1e-6);
+        assert!((get_metric(&rows[0], "battery_rate_w") - (-12.4)).abs() < 1e-6);
+        assert!((get_metric(&rows[0], "cpu_mhz") - 2100.0).abs() < 1e-6);
+        assert!((get_metric(&rows[0], "cpu_mhz_limit") - 2200.0).abs() < 1e-6);
+        assert!((get_metric(&rows[0], "gpu_throttle") - 0.0).abs() < 1e-6);
+    }
+
+    // Verify open_readonly succeeds on a synthetic legacy DB missing new sample columns
+    let legacy_path = dir.join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE samples (ts REAL PRIMARY KEY, cpu_pct REAL, ram_pct REAL) WITHOUT ROWID;
+             INSERT INTO samples VALUES (1000.0, 12.5, 44.0);",
+        )
+        .unwrap();
+    }
+    let ro = Storage::open_readonly(&legacy_path).unwrap();
+    let legacy_rows = ro.query_samples(900.0, 1100.0, 10);
+    assert_eq!(legacy_rows.len(), 1);
+    assert!((get_metric(&legacy_rows[0], "cpu_pct") - 12.5).abs() < 1e-6);
+
+    drop(ro);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_winapi_drivers_and_network_filters() {
+    let drivers = winapi::loaded_third_party_drivers();
+    assert!(
+        !drivers.is_empty(),
+        "expected active non-inbox kernel drivers on Windows 11"
+    );
+    assert!(winapi::network_octets().is_some());
+
+    let dir = temp_test_dir("cfg_thr");
+    let toml_path = dir.join("config.toml");
+    std::fs::write(&toml_path, "gpu_throttle_min_temp_c = 75\n").unwrap();
+    let cfg = load_config(Some(&toml_path)).unwrap();
+    assert!((cfg.gpu_throttle_min_temp_c - 75.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_notification_toggle_cli_and_persistence() {
+    let dir = temp_test_dir("notify_toggle");
+    let cfg = MonitorConfig {
+        data_dir: dir.clone(),
+        ..MonitorConfig::default()
+    };
+
+    assert_eq!(cmd_notify(&cfg, "status"), 0);
+
+    // Mute and verify persistence across Storage::open_readonly and Monitor::new
+    assert_eq!(cmd_notify(&cfg, "off"), 0);
+    {
+        let ro = Storage::open_readonly(&cfg.db_path()).unwrap();
+        assert_eq!(ro.get_notifications_enabled(), Some(false));
+    }
+    {
+        let mon = Monitor::new(cfg.clone()).unwrap();
+        assert!(!mon.core.events.notifier.enabled);
+    }
+
+    // Toggle back on, toggle off again, force on, and reject invalid action
+    assert_eq!(cmd_notify(&cfg, "toggle"), 0);
+    assert_eq!(
+        Storage::open_readonly(&cfg.db_path())
+            .unwrap()
+            .get_notifications_enabled(),
+        Some(true)
+    );
+    assert_eq!(cmd_notify(&cfg, "toggle"), 0);
+    assert_eq!(
+        Storage::open_readonly(&cfg.db_path())
+            .unwrap()
+            .get_notifications_enabled(),
+        Some(false)
+    );
+    assert_eq!(cmd_notify(&cfg, "on"), 0);
+    assert_eq!(
+        Storage::open_readonly(&cfg.db_path())
+            .unwrap()
+            .get_notifications_enabled(),
+        Some(true)
+    );
+    assert_eq!(cmd_notify(&cfg, "invalid"), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_window_stall_lock_suppression_s0ix_sleep_and_commit_starvation() {
+    // 1. Lock-screen / secure-desktop suppression for taskbar & foreground probes
+    assert!(!should_record_window_stall(
+        3100.0, 500.0, true, true, true, true
+    ));
+    assert!(!should_record_window_stall(
+        3100.0, 500.0, true, false, false, false
+    ));
+    assert!(!should_record_window_stall(
+        120.0, 500.0, false, false, true, false
+    ));
+    assert!(should_record_window_stall(
+        1200.0, 500.0, false, false, true, false
+    ));
+    assert!(should_record_window_stall(
+        200.0, 500.0, true, false, true, false
+    ));
+
+    // 2. Short Modern Standby (S0ix) sleep detection via unbiased clock drift
+    assert!(detect_sleep_gap(1.0, 30.0, Some((100.0, 100.0)), (101.0, 101.0)).is_none());
+    let s0ix = detect_sleep_gap(3.0, 30.0, Some((100.0, 100.0)), (103.0, 100.5))
+        .expect("2.5s S0ix sleep must be detected even below 30s wall threshold");
+    assert!((s0ix - 2.5).abs() < 1e-6);
+    let wall = detect_sleep_gap(45.0, 30.0, Some((100.0, 100.0)), (145.0, 145.0))
+        .expect("large wall gap must be detected");
+    assert!((wall - 45.0).abs() < 1e-6);
+
+    // 3. Post-resume DPC storm grace suppresses brief wake-up spikes, then detects real storms
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    let mut uif = UiFreeze::new();
+    uif.set_resume_grace(110.0);
+    for t in [101.0, 103.0, 105.0, 108.0] {
+        let mut s = make_sample(t, 30.0, 45.0);
+        s.insert("dpc_pct".to_string(), 22.0);
+        s.insert("dpc_max_core_pct".to_string(), 55.0);
+        uif.on_sample(&mut mon, &s, t);
+    }
+    assert!(
+        mon.events.events.is_empty(),
+        "DPC burst during post-resume grace must be suppressed"
+    );
+    for t in [111.0, 113.0, 115.0] {
+        let mut s = make_sample(t, 30.0, 45.0);
+        s.insert("dpc_pct".to_string(), 22.0);
+        s.insert("dpc_max_core_pct".to_string(), 55.0);
+        uif.on_sample(&mut mon, &s, t);
+    }
+    assert!(
+        mon.events.events.iter().any(|e| e.kind == "dpc_storm"),
+        "real DPC storm after resume grace expires must be reported"
+    );
+
+    // 4. Commit-limit starvation (high commit, moderate RAM) distinguishes itself from RAM swap thrashing
+    let cfg = MonitorConfig {
+        memory_sustain_sec: 5.0,
+        ..MonitorConfig::default()
+    };
+    let mut mon_mem = ReplayMonitor::new(cfg.clone());
+    let mut mp = MemoryPressure::default();
+    let mut s_commit = make_sample(200.0, 20.0, 72.0);
+    s_commit.insert("commit_pct".to_string(), 96.5);
+    s_commit.insert("hard_faults_ps".to_string(), 400.0);
+    mp.on_sample(&mut mon_mem, &s_commit, 200.0);
+    mp.on_sample(&mut mon_mem, &s_commit, 210.0);
+    assert_eq!(mon_mem.events.events.len(), 1);
+    assert!(
+        mon_mem.events.events[0]
+            .title
+            .contains("commit limit near exhaustion"),
+        "unexpected title: {}",
+        mon_mem.events.events[0].title
+    );
+    assert!(
+        !mon_mem.events.events[0].title.contains("swap thrashing"),
+        "moderate-RAM commit starvation must not claim swap thrashing: {}",
+        mon_mem.events.events[0].title
+    );
+
+    // Verify offline RCA recommends enlarging pagefile for commit-limit starvation
+    // even on closed episodes whose closing commit_pct dropped below 90%
+    let dir = temp_test_dir("commit_rca");
+    let mut st = Storage::new(&dir.join("metrics.db")).unwrap();
+    let now = unix_now();
+    let mut closed_details = mon_mem.events.events[0].details.clone();
+    closed_details["ram_pct"] = json!(63.5);
+    closed_details["commit_pct"] = json!(84.4);
+    closed_details["peak_pct"] = json!(98.1);
+    let ev_id = st.insert_event(
+        now - 120.0,
+        now,
+        "memory_pressure",
+        "critical",
+        &mon_mem.events.events[0].title,
+        &closed_details,
+    );
+    let rca_ctx = build_event_context(&st, &cfg, Some(ev_id), None).unwrap();
+    let rca = offline_explain_event(&rca_ctx, None);
+    assert!(rca.contains("Commit-limit starvation"), "{}", rca);
+    assert!(rca.contains("16384"), "{}", rca);
+
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
 }

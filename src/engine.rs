@@ -14,10 +14,27 @@ use crate::tray::TrayController;
 use crate::winapi;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Append a timestamped operational log entry to `<data_dir>/monitor.log`.
+pub fn append_monitor_log(data_dir: &Path, level: &str, msg: &str) {
+    if !data_dir.as_os_str().is_empty() && !data_dir.exists() {
+        let _ = std::fs::create_dir_all(data_dir);
+    }
+    let log_path = data_dir.join("monitor.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "{} [{}] {}", ts, level, msg);
+    }
+}
 
 /// Prevents two monitor daemons from writing to the same `data/` directory.
 pub struct InstanceLock {
@@ -143,6 +160,27 @@ impl MonitorContext for MonitorCore {
     }
 }
 
+/// Detect OS sleep/resume via either a wall-clock jump exceeding `wall_threshold_sec`
+/// or Modern Standby (S0ix) clock divergence (`GetTickCount64` advancing faster than
+/// `QueryUnbiasedInterruptTime` by more than 1 second).
+pub fn detect_sleep_gap(
+    wall_gap_sec: f64,
+    wall_threshold_sec: f64,
+    prev_clocks: Option<(f64, f64)>,
+    curr_clocks: (f64, f64),
+) -> Option<f64> {
+    if wall_gap_sec > wall_threshold_sec {
+        return Some(wall_gap_sec);
+    }
+    if let Some((p_up, p_unb)) = prev_clocks {
+        let slept = (curr_clocks.0 - p_up) - (curr_clocks.1 - p_unb);
+        if slept > 1.0 {
+            return Some(slept);
+        }
+    }
+    None
+}
+
 pub struct Monitor {
     pub core: MonitorCore,
     pub rules: RuleEngine,
@@ -151,6 +189,7 @@ pub struct Monitor {
     started_at: f64,
     grace_until: f64,
     last_tick_ts: Option<f64>,
+    last_sleep_clocks: Option<(f64, f64)>,
     next_proc_sweep: f64,
     next_flush: f64,
     next_train: f64,
@@ -168,7 +207,10 @@ impl Monitor {
         let proc_hist_sec = (cfg.window_sec as f64 * 6.0).max(120.0);
         let mut procs = ProcessTracker::new(proc_hist_sec);
         procs.cmdline_attribution = cfg.cmdline_attribution;
-        let events = EventManager::new(&cfg);
+        let mut events = EventManager::new(&cfg);
+        if let Some(saved) = storage.get_notifications_enabled() {
+            events.notifier.enabled = saved;
+        }
         let trainer = Trainer::new(&cfg.data_dir);
         let model = trainer.load_saved(cfg.retrain_interval_min * 60.0 * 4.0);
 
@@ -176,11 +218,14 @@ impl Monitor {
         let rules = RuleEngine::new(&recent_leaks);
 
         let ui_probe = if cfg.ui_probe_enabled {
-            Some(ResponsivenessProbe::new(
-                cfg.ui_probe_interval_ms,
-                cfg.ui_ping_timeout_ms,
-                cfg.ui_stall_warn_ms,
-            ))
+            Some(
+                ResponsivenessProbe::new(
+                    cfg.ui_probe_interval_ms,
+                    cfg.ui_ping_timeout_ms,
+                    cfg.ui_stall_warn_ms,
+                )
+                .with_hang_capture(cfg.ui_hang_capture),
+            )
         } else {
             None
         };
@@ -211,6 +256,7 @@ impl Monitor {
             started_at: now,
             grace_until,
             last_tick_ts: None,
+            last_sleep_clocks: Some(winapi::sleep_clocks()),
             next_proc_sweep: 0.0,
             next_flush: 0.0,
             next_train,
@@ -221,13 +267,27 @@ impl Monitor {
     pub fn run(&mut self, enable_tray: bool) -> Result<(), String> {
         let mut lock = InstanceLock::new(self.core.cfg.lock_path());
         lock.acquire()?;
+        let stale_closed = self.core.storage.close_stale_open_events();
+        append_monitor_log(
+            &self.core.cfg.data_dir,
+            "INFO",
+            &format!(
+                "resmon v4 started (PID {}, tray={}, closed_stale_open={})",
+                winapi::current_pid(),
+                enable_tray || self.core.cfg.tray_enabled,
+                stale_closed
+            ),
+        );
         winapi::install_ctrl_handler(Arc::clone(&self.stop));
         // Keep the 1 Hz sampler thread in Windows Efficiency Mode (EcoQoS) so foreground
         // work and HighQoS `probe-*` UI responsiveness threads keep P-core priority.
         let _ = winapi::set_current_thread_eco_qos();
 
         if enable_tray || self.core.cfg.tray_enabled {
-            self.tray = Some(TrayController::start(Arc::clone(&self.stop)));
+            self.tray = Some(TrayController::start(
+                Arc::clone(&self.stop),
+                self.core.events.notifier.enabled,
+            ));
         }
 
         let now = unix_now();
@@ -267,24 +327,61 @@ impl Monitor {
 
         if let Some(ref tray) = self.tray {
             self.core.events.notifier.paused_until = tray.paused_until();
+            if tray.take_notify_changed() {
+                let enabled = tray.notifications_enabled();
+                self.core.events.notifier.enabled = enabled;
+                let _ = self.core.storage.set_notifications_enabled(enabled);
+                append_monitor_log(
+                    &self.core.cfg.data_dir,
+                    "INFO",
+                    &format!(
+                        "Notifications toggled {} via tray",
+                        if enabled { "ON" } else { "OFF" }
+                    ),
+                );
+                self.next_flush = 0.0;
+            }
         }
 
         let s = self.core.sampler.sample();
         let now = get_metric_or(&s, "ts", unix_now());
+        let curr_clocks = winapi::sleep_clocks();
 
         if let Some(last_ts) = self.last_tick_ts {
             let sleep_gap = (5.0 * self.core.cfg.sample_interval_sec).max(30.0);
-            if now - last_ts > sleep_gap {
+            if let Some(slept) = detect_sleep_gap(
+                now - last_ts,
+                sleep_gap,
+                self.last_sleep_clocks,
+                curr_clocks,
+            ) {
+                self.rules.close_open_on_sleep(&mut self.core, last_ts);
+                append_monitor_log(
+                    &self.core.cfg.data_dir,
+                    "INFO",
+                    &format!(
+                        "Sleep/resume gap detected ({:.1}s); closed active episodes and re-primed samplers",
+                        slept
+                    ),
+                );
                 self.core.sampler.prime();
                 self.core.aggregator.reset();
                 self.core.procs.reset();
                 self.rules.reset();
-                self.grace_until = now + self.core.cfg.grace_period_sec;
+                self.rules.set_resume_grace(now + 10.0);
+                let ml_grace = if slept >= 15.0 {
+                    self.core.cfg.grace_period_sec
+                } else {
+                    15.0
+                };
+                self.grace_until = self.grace_until.max(now + ml_grace);
                 self.last_tick_ts = Some(now);
+                self.last_sleep_clocks = Some(curr_clocks);
                 return;
             }
         }
         self.last_tick_ts = Some(now);
+        self.last_sleep_clocks = Some(curr_clocks);
         self.core.last_sample = Some(s.clone());
 
         if now >= self.next_proc_sweep {
@@ -321,6 +418,22 @@ impl Monitor {
         if now >= self.next_flush {
             self.next_flush = now + Self::FLUSH_EVERY_SEC;
             self.core.storage.flush();
+            if let Some(db_enabled) = self.core.storage.get_notifications_enabled() {
+                if db_enabled != self.core.events.notifier.enabled {
+                    self.core.events.notifier.enabled = db_enabled;
+                    if let Some(ref tray) = self.tray {
+                        tray.set_notifications_enabled(db_enabled);
+                    }
+                    append_monitor_log(
+                        &self.core.cfg.data_dir,
+                        "INFO",
+                        &format!(
+                            "Notifications synced {} from storage",
+                            if db_enabled { "ON" } else { "OFF" }
+                        ),
+                    );
+                }
+            }
             self.write_state(&s, now);
             if let Some(ref tray) = self.tray {
                 let bat = get_metric(&s, "battery_pct");
@@ -334,13 +447,21 @@ impl Monitor {
                 } else {
                     String::new()
                 };
+                let alert_tag = if !self.core.events.notifier.enabled {
+                    " [muted]"
+                } else if self.core.events.notifier.paused_until > mono_now() {
+                    " [paused]"
+                } else {
+                    ""
+                };
                 let tip = format!(
-                    "resmon v4.0 — CPU {:.0}%, RAM {:.0}%, Commit {:.0}%{} ({} alerts)",
+                    "resmon v4.0 — CPU {:.0}%, RAM {:.0}%, Commit {:.0}%{} ({} alerts{})",
                     get_metric_or(&s, "cpu_pct", 0.0),
                     get_metric_or(&s, "ram_pct", 0.0),
                     get_metric_or(&s, "commit_pct", 0.0),
                     pwr_tag,
-                    self.core.events.open_events.len()
+                    self.core.events.open_events.len(),
+                    alert_tag
                 );
                 tray.set_tooltip(&tip);
             }
@@ -411,6 +532,11 @@ impl Monitor {
         if let Some(ref sample) = self.core.last_sample {
             self.write_state_with_stopped(sample, now, true);
         }
+        append_monitor_log(
+            &self.core.cfg.data_dir,
+            "INFO",
+            &format!("resmon v4 stopped cleanly (PID {})", winapi::current_pid()),
+        );
     }
 
     pub fn write_state(&self, sample: &MetricMap, now: f64) {
@@ -465,6 +591,10 @@ impl Monitor {
             .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
             .unwrap_or_default();
 
+        let paused_sec = (self.core.events.notifier.paused_until - mono_now())
+            .max(0.0)
+            .round() as u64;
+
         let state = json!({
             "pid": winapi::current_pid(),
             "engine": "rust-v4",
@@ -478,6 +608,11 @@ impl Monitor {
             "activity": self.core.activity(now - 30.0),
             "responsiveness": resp_snap,
             "model": model_info,
+            "notifications": {
+                "enabled": self.core.events.notifier.enabled,
+                "paused_sec": paused_sec,
+                "min_severity": self.core.cfg.toast_min_severity,
+            },
             "open_events": open_evs,
         });
 

@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod events;
 pub mod features;
+pub mod hangcapture;
 pub mod processes;
 pub mod replay;
 pub mod responsiveness;

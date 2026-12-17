@@ -513,7 +513,7 @@ fn format_daemon_badges(daemon_state: Option<&Value>) -> (String, String) {
     };
 
     let m = &st["model"];
-    let ml_str = if m["ready"].as_bool().unwrap_or(false) {
+    let mut ml_str = if m["ready"].as_bool().unwrap_or(false) {
         format!(
             "ML: {} win (thr {:.2})",
             m["windows"].as_i64().unwrap_or(0),
@@ -522,6 +522,9 @@ fn format_daemon_badges(daemon_state: Option<&Value>) -> (String, String) {
     } else {
         "ML: baseline/training".to_string()
     };
+    if alive && st["notifications"]["enabled"].as_bool() == Some(false) {
+        ml_str.push_str(" [MUTED]");
+    }
     (ui_str, ml_str)
 }
 

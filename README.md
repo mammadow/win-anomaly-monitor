@@ -84,6 +84,7 @@ cargo build --release
 | `resmon explain [ID\|latest] [-q QUESTION] [--offline]` | Run forensic root-cause analysis (RCA) on a specific or latest event |
 | `resmon ask "<question>" [-H 24] [--offline]` | Ask natural-language diagnostic questions over recent telemetry |
 | `resmon diagnose [-H 24] [--json]` | Run a holistic system health audit and prioritized action plan |
+| `resmon capture [--foreground \| --pid P --tid T] [--json]` | Snapshot what a UI thread is waiting on right now: wait chain, kernel wait reason, call stack (default: the taskbar's explorer.exe thread). The daemon does this automatically ~1 s into every foreground/taskbar freeze and attaches it to the `ui_freeze` event (`report -v`) |
 | `resmon tune [-d DAYS]` | Replay recorded history across `(alert_quantile, min_consecutive_windows)` grid |
 | `resmon reset [-y]` | Wipe recorded database and learned model to start fresh |
 

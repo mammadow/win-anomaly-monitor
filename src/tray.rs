@@ -41,6 +41,9 @@ const SM_CYICON: i32 = 12;
 const SM_CXSMICON: i32 = 49;
 const SM_CYSMICON: i32 = 50;
 const MF_STRING: u32 = 0x00000000;
+const MF_GRAYED: u32 = 0x0000_0001;
+const MF_UNCHECKED: u32 = 0x0000_0000;
+const MF_CHECKED: u32 = 0x0000_0008;
 const MF_SEPARATOR: u32 = 0x00000800;
 const TPM_BOTTOMALIGN: u32 = 0x0020;
 const TPM_LEFTALIGN: u32 = 0x0000;
@@ -51,6 +54,7 @@ const CMD_OPEN_TOP: usize = 1001;
 const CMD_EXPLAIN_LATEST: usize = 1002;
 const CMD_PAUSE_1H: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_TOGGLE_NOTIFY: usize = 1005;
 
 #[repr(C)]
 struct POINT {
@@ -205,22 +209,28 @@ pub struct TrayController {
     stop: Arc<AtomicBool>,
     tooltip: Arc<Mutex<String>>,
     pause_until: Arc<Mutex<f64>>,
+    notify_enabled: Arc<AtomicBool>,
+    notify_changed: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TrayController {
-    pub fn start(stop: Arc<AtomicBool>) -> Self {
+    pub fn start(stop: Arc<AtomicBool>, initial_notify_enabled: bool) -> Self {
         let tooltip = Arc::new(Mutex::new("resmon v4.0 — Initializing...".to_string()));
         let pause_until = Arc::new(Mutex::new(0.0f64));
+        let notify_enabled = Arc::new(AtomicBool::new(initial_notify_enabled));
+        let notify_changed = Arc::new(AtomicBool::new(false));
 
         let stop_c = Arc::clone(&stop);
         let tip_c = Arc::clone(&tooltip);
         let pause_c = Arc::clone(&pause_until);
+        let notify_c = Arc::clone(&notify_enabled);
+        let changed_c = Arc::clone(&notify_changed);
 
         let handle = thread::Builder::new()
             .name("tray-ui".to_string())
             .spawn(move || {
-                tray_thread_main(stop_c, tip_c, pause_c);
+                tray_thread_main(stop_c, tip_c, pause_c, notify_c, changed_c);
             })
             .ok();
 
@@ -228,6 +238,8 @@ impl TrayController {
             stop,
             tooltip,
             pause_until,
+            notify_enabled,
+            notify_changed,
             handle,
         }
     }
@@ -240,6 +252,21 @@ impl TrayController {
 
     pub fn paused_until(&self) -> f64 {
         self.pause_until.lock().map(|g| *g).unwrap_or(0.0)
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.notify_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_notifications_enabled(&self, enabled: bool) {
+        self.notify_enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            clear_pending_balloons();
+        }
+    }
+
+    pub fn take_notify_changed(&self) -> bool {
+        self.notify_changed.swap(false, Ordering::SeqCst)
     }
 
     pub fn close(&mut self) {
@@ -259,6 +286,8 @@ impl Drop for TrayController {
 struct TrayActionState {
     stop: Arc<AtomicBool>,
     pause_until: Arc<Mutex<f64>>,
+    notify_enabled: Arc<AtomicBool>,
+    notify_changed: Arc<AtomicBool>,
 }
 
 static TRAY_STATE: Mutex<Option<TrayActionState>> = Mutex::new(None);
@@ -303,15 +332,49 @@ unsafe fn show_context_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let add_item = |id: usize, label: &str| {
+    let (enabled, pause_rem_min) = TRAY_STATE
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().map(|st| {
+                let en = st.notify_enabled.load(Ordering::Relaxed);
+                let pu = st.pause_until.lock().map(|p| *p).unwrap_or(0.0);
+                let rem = (pu - mono_now()).max(0.0);
+                let min = if rem > 0.0 {
+                    (rem / 60.0).ceil() as u64
+                } else {
+                    0
+                };
+                (en, min)
+            })
+        })
+        .unwrap_or((true, 0));
+
+    let add_item = |id: usize, flags: u32, label: &str| {
         let wide: Vec<u16> = format!("{}\0", label).encode_utf16().collect();
-        let _ = AppendMenuW(menu, MF_STRING, id, wide.as_ptr());
+        let _ = AppendMenuW(menu, flags, id, wide.as_ptr());
     };
-    add_item(CMD_OPEN_TOP, "Live Dashboard (resmon top)");
-    add_item(CMD_EXPLAIN_LATEST, "Explain Latest Event");
-    add_item(CMD_PAUSE_1H, "Pause Toast Alerts (1 hour)");
+    add_item(CMD_OPEN_TOP, MF_STRING, "Live Dashboard (resmon top)");
+    add_item(CMD_EXPLAIN_LATEST, MF_STRING, "Explain Latest Event");
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    add_item(CMD_EXIT, "Stop Monitor");
+    add_item(
+        CMD_TOGGLE_NOTIFY,
+        MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+        "Notifications",
+    );
+    if !enabled {
+        add_item(CMD_PAUSE_1H, MF_STRING | MF_GRAYED, "Pause Alerts (1 hour)");
+    } else if pause_rem_min > 0 {
+        add_item(
+            CMD_PAUSE_1H,
+            MF_STRING,
+            &format!("Resume Alerts (paused {} min)", pause_rem_min),
+        );
+    } else {
+        add_item(CMD_PAUSE_1H, MF_STRING, "Pause Alerts (1 hour)");
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add_item(CMD_EXIT, MF_STRING, "Stop Monitor");
 
     let mut pt = POINT { x: 0, y: 0 };
     let _ = GetCursorPos(&mut pt);
@@ -335,11 +398,34 @@ fn handle_menu_command(cmd: usize) {
     match cmd {
         CMD_OPEN_TOP => spawn_cli_window(&["top"]),
         CMD_EXPLAIN_LATEST => spawn_cli_window(&["explain", "--wait"]),
+        CMD_TOGGLE_NOTIFY => {
+            if let Ok(guard) = TRAY_STATE.lock() {
+                if let Some(ref st) = *guard {
+                    let next = !st.notify_enabled.load(Ordering::SeqCst);
+                    st.notify_enabled.store(next, Ordering::SeqCst);
+                    if let Ok(mut p) = st.pause_until.lock() {
+                        *p = 0.0;
+                    }
+                    if !next {
+                        clear_pending_balloons();
+                    }
+                    st.notify_changed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
         CMD_PAUSE_1H => {
             if let Ok(guard) = TRAY_STATE.lock() {
                 if let Some(ref st) = *guard {
+                    if !st.notify_enabled.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if let Ok(mut p) = st.pause_until.lock() {
-                        *p = mono_now() + 3600.0;
+                        if *p > mono_now() {
+                            *p = 0.0;
+                        } else {
+                            *p = mono_now() + 3600.0;
+                            clear_pending_balloons();
+                        }
                     }
                 }
             }
@@ -384,6 +470,12 @@ struct TrayBalloon {
 
 static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PENDING_BALLOONS: Mutex<VecDeque<TrayBalloon>> = Mutex::new(VecDeque::new());
+
+fn clear_pending_balloons() {
+    if let Ok(mut q) = PENDING_BALLOONS.lock() {
+        q.clear();
+    }
+}
 
 /// Deliver a Windows balloon/toast notification via `Shell_NotifyIconW(NIF_INFO)` with zero PowerShell spawn.
 pub fn show_balloon_notification(title: &str, body: &str, severity: &str) {
@@ -488,11 +580,15 @@ fn tray_thread_main(
     stop: Arc<AtomicBool>,
     tooltip: Arc<Mutex<String>>,
     pause_until: Arc<Mutex<f64>>,
+    notify_enabled: Arc<AtomicBool>,
+    notify_changed: Arc<AtomicBool>,
 ) {
     if let Ok(mut guard) = TRAY_STATE.lock() {
         *guard = Some(TrayActionState {
             stop: Arc::clone(&stop),
             pause_until,
+            notify_enabled,
+            notify_changed,
         });
     }
 

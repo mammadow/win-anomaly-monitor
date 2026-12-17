@@ -119,6 +119,28 @@ pub enum Commands {
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
+    /// Toggle or check Windows toast notifications (`toggle`, `on`, `off`, `status`)
+    Notify {
+        /// Action: `toggle` (default), `on`, `off`, or `status`
+        #[arg(default_value = "toggle")]
+        action: String,
+    },
+    /// Snapshot what a UI thread is waiting on right now: wait chain, kernel wait reason
+    /// and call stack (default: explorer.exe's taskbar thread)
+    Capture {
+        /// Thread to capture (default: the taskbar's UI thread)
+        #[arg(long = "tid", requires = "pid")]
+        tid: Option<u32>,
+        /// Process owning --tid
+        #[arg(long = "pid", requires = "tid")]
+        pid: Option<u32>,
+        /// Capture the foreground window's UI thread instead of the taskbar's
+        #[arg(long = "foreground", conflicts_with = "tid")]
+        foreground: bool,
+        /// Output machine-readable JSON
+        #[arg(long = "json")]
+        json_out: bool,
+    },
 }
 
 pub fn run_cli(args: CliArgs) -> i32 {
@@ -183,7 +205,49 @@ pub fn run_cli(args: CliArgs) -> i32 {
             }
         },
         Commands::Reset { yes } => cmd_reset(&cfg, yes),
+        Commands::Notify { action } => cmd_notify(&cfg, &action),
+        Commands::Capture {
+            tid,
+            pid,
+            foreground,
+            json_out,
+        } => cmd_capture(pid, tid, foreground, json_out),
     }
+}
+
+pub fn cmd_capture(pid: Option<u32>, tid: Option<u32>, foreground: bool, json_out: bool) -> i32 {
+    let (pid, tid) = match (pid, tid) {
+        (Some(p), Some(t)) => (p, t),
+        _ => {
+            let hwnd = if foreground {
+                winapi::foreground_window()
+            } else {
+                winapi::taskbar_window()
+            };
+            let Some(hwnd) = hwnd else {
+                eprintln!(
+                    "No {} window found.",
+                    if foreground { "foreground" } else { "taskbar" }
+                );
+                return 1;
+            };
+            let hwnd = winapi::real_window_from_ghost(hwnd).unwrap_or(hwnd);
+            winapi::window_owner(hwnd)
+        }
+    };
+    if pid == 0 || tid == 0 {
+        eprintln!("Could not resolve the window's owning thread.");
+        return 1;
+    }
+    let cap = crate::hangcapture::capture_thread(pid, tid);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&cap).unwrap_or_default());
+    } else {
+        for line in crate::hangcapture::render_lines(&cap) {
+            println!("{}", line);
+        }
+    }
+    0
 }
 
 pub fn cmd_run(cfg: MonitorConfig, tray: bool) -> i32 {
@@ -343,6 +407,24 @@ pub fn cmd_status(cfg: &MonitorConfig) -> i32 {
             );
         }
 
+        if let Some(notif) = st.get("notifications").filter(|v| v.is_object()) {
+            let enabled = notif["enabled"]
+                .as_bool()
+                .unwrap_or(cfg.toast_notifications);
+            let paused_sec = notif["paused_sec"].as_u64().unwrap_or(0);
+            let min_sev = notif["min_severity"]
+                .as_str()
+                .unwrap_or(&cfg.toast_min_severity);
+            if !enabled {
+                println!("Alerts:  MUTED (use tray menu or `resmon notify on` to re-enable)");
+            } else if paused_sec > 0 {
+                let mins = (paused_sec as f64 / 60.0).ceil() as u64;
+                println!("Alerts:  PAUSED ({} min left)", mins);
+            } else {
+                println!("Alerts:  enabled (min severity: {})", min_sev);
+            }
+        }
+
         if let Some(open_evs) = st["open_events"].as_array() {
             if !open_evs.is_empty() {
                 println!("Open ({}):", open_evs.len());
@@ -421,7 +503,14 @@ pub fn cmd_report(
         if verbose {
             if let Some(obj) = r.details.as_object() {
                 for (k, v) in obj {
-                    println!("      {}: {}", k, v);
+                    if k == "hang_capture" && v.is_object() {
+                        println!("      hang_capture:");
+                        for line in crate::hangcapture::render_lines(v) {
+                            println!("        {}", line);
+                        }
+                    } else {
+                        println!("      {}: {}", k, v);
+                    }
                 }
             }
         }
@@ -634,6 +723,78 @@ pub fn cmd_reset(cfg: &MonitorConfig, yes: bool) -> i32 {
     }
     println!("Reset complete.");
     0
+}
+
+pub fn cmd_notify(cfg: &MonitorConfig, action: &str) -> i32 {
+    let act = action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "status" => {
+            let enabled = if cfg.db_path().exists() {
+                Storage::open_readonly(&cfg.db_path())
+                    .ok()
+                    .and_then(|st| st.get_notifications_enabled())
+                    .unwrap_or(cfg.toast_notifications)
+            } else {
+                cfg.toast_notifications
+            };
+            let paused_sec = read_state_file(&cfg.state_path())
+                .filter(|st| !st["stopped"].as_bool().unwrap_or(true))
+                .and_then(|st| st["notifications"]["paused_sec"].as_u64())
+                .unwrap_or(0);
+            if !enabled {
+                println!("Notifications: OFF (muted; events are still logged)");
+            } else if paused_sec > 0 {
+                let mins = (paused_sec as f64 / 60.0).ceil() as u64;
+                println!(
+                    "Notifications: PAUSED ({} min left; min severity: {})",
+                    mins, cfg.toast_min_severity
+                );
+            } else {
+                println!(
+                    "Notifications: ON (min severity: {})",
+                    cfg.toast_min_severity
+                );
+            }
+            0
+        }
+        "on" | "off" | "toggle" => {
+            let mut st = match Storage::new(&cfg.db_path()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            let cur = st
+                .get_notifications_enabled()
+                .unwrap_or(cfg.toast_notifications);
+            let next = match act.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => !cur,
+            };
+            if let Err(e) = st.set_notifications_enabled(next) {
+                eprintln!("{}", e);
+                return 1;
+            }
+            if next {
+                println!(
+                    "Notifications: ON (min severity: {})",
+                    cfg.toast_min_severity
+                );
+            } else {
+                println!("Notifications: OFF (muted; events are still logged)");
+            }
+            0
+        }
+        _ => {
+            eprintln!(
+                "Invalid action {:?}: expected 'toggle', 'on', 'off', or 'status'.",
+                action
+            );
+            2
+        }
+    }
 }
 
 pub fn parse_and_run_from<I, T>(itr: I) -> i32

@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SCHEMA_VERSION: i32 = 3;
+pub const META_NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
 
-pub const SAMPLE_COLUMNS: [&str; 22] = [
+pub const SAMPLE_COLUMNS: [&str; 27] = [
     "ts",
     "cpu_pct",
     "core_max_pct",
@@ -28,6 +29,10 @@ pub const SAMPLE_COLUMNS: [&str; 22] = [
     "net_recv_bps",
     "disk_free_gb",
     "on_ac",
+    "battery_pct",
+    "battery_rate_w",
+    "cpu_mhz",
+    "cpu_mhz_limit",
     "user_active",
     "gpu_awake",
     "gpu_util_pct",
@@ -35,6 +40,7 @@ pub const SAMPLE_COLUMNS: [&str; 22] = [
     "gpu_temp_c",
     "gpu_vram_pct",
     "gpu_clock_mhz",
+    "gpu_throttle",
     "hard_faults_ps",
 ];
 
@@ -85,8 +91,10 @@ fn clean_opt(v: f64) -> Option<f64> {
 pub struct Storage {
     pub path: PathBuf,
     conn: Connection,
+    sample_cols: Vec<&'static str>,
     sample_buf: Vec<Vec<Option<f64>>>,
     window_buf: Vec<Vec<Option<f64>>>,
+    last_err_log: Option<std::time::Instant>,
 }
 
 impl Storage {
@@ -104,8 +112,10 @@ impl Storage {
         let mut st = Self {
             path: path.to_path_buf(),
             conn,
+            sample_cols: SAMPLE_COLUMNS.to_vec(),
             sample_buf: Vec::new(),
             window_buf: Vec::new(),
+            last_err_log: None,
         };
         st.migrate()?;
         Ok(st)
@@ -118,12 +128,88 @@ impl Storage {
             .map_err(|e| format!("SQLite read-only open failed: {}", e))?;
         conn.busy_timeout(Duration::from_secs(10))
             .map_err(|e| e.to_string())?;
+        let sample_cols = detect_sample_columns(&conn);
         Ok(Self {
             path: path.to_path_buf(),
             conn,
+            sample_cols,
             sample_buf: Vec::new(),
             window_buf: Vec::new(),
+            last_err_log: None,
         })
+    }
+
+    fn log_error(&mut self, msg: &str) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_err_log {
+            if now.duration_since(prev) < Duration::from_secs(60) {
+                return;
+            }
+        }
+        self.last_err_log = Some(now);
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let log_path = data_dir.join("monitor.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(f, "{} [ERROR] [storage] {}", ts, msg);
+        }
+    }
+
+    /// Close any events left `is_open = 1` in SQLite from a previously crashed or
+    /// forcibly terminated monitor session. Must only be called after acquiring `InstanceLock`.
+    pub fn close_stale_open_events(&mut self) -> usize {
+        match self
+            .conn
+            .execute("UPDATE events SET is_open = 0 WHERE is_open = 1", [])
+        {
+            Ok(n) => n,
+            Err(e) => {
+                self.log_error(&format!("close_stale_open_events failed: {}", e));
+                0
+            }
+        }
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![key, value],
+            )
+            .map(|_| ())
+            .map_err(|e| {
+                let msg = format!("set_meta({}) failed: {}", key, e);
+                self.log_error(&msg);
+                msg
+            })
+    }
+
+    pub fn get_notifications_enabled(&self) -> Option<bool> {
+        match self.get_meta(META_NOTIFICATIONS_ENABLED)?.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn set_notifications_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.set_meta(
+            META_NOTIFICATIONS_ENABLED,
+            if enabled { "true" } else { "false" },
+        )
     }
 
     fn migrate(&mut self) -> Result<(), String> {
@@ -209,34 +295,67 @@ impl Storage {
         if self.sample_buf.is_empty() && self.window_buf.is_empty() {
             return;
         }
-        if let Ok(tx) = self.conn.transaction() {
-            if !self.sample_buf.is_empty() {
-                let cols_str = SAMPLE_COLUMNS.join(", ");
-                let placeholders = vec!["?"; SAMPLE_COLUMNS.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR REPLACE INTO samples ({}) VALUES ({})",
-                    cols_str, placeholders
-                );
-                if let Ok(mut stmt) = tx.prepare_cached(&sql) {
-                    for row in self.sample_buf.drain(..) {
-                        let _ = stmt.execute(params_from_iter(row.iter()));
+        let mut first_err: Option<String> = None;
+        match self.conn.transaction() {
+            Ok(tx) => {
+                if !self.sample_buf.is_empty() {
+                    let cols_str = SAMPLE_COLUMNS.join(", ");
+                    let placeholders = vec!["?"; SAMPLE_COLUMNS.len()].join(", ");
+                    let sql = format!(
+                        "INSERT OR REPLACE INTO samples ({}) VALUES ({})",
+                        cols_str, placeholders
+                    );
+                    match tx.prepare_cached(&sql) {
+                        Ok(mut stmt) => {
+                            for row in self.sample_buf.drain(..) {
+                                if let Err(e) = stmt.execute(params_from_iter(row.iter())) {
+                                    if first_err.is_none() {
+                                        first_err = Some(format!("sample insert failed: {}", e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            first_err = Some(format!("sample prepare failed: {}", e));
+                        }
+                    }
+                }
+                if !self.window_buf.is_empty() {
+                    let cols_str = WINDOW_COLUMNS.join(", ");
+                    let placeholders = vec!["?"; WINDOW_COLUMNS.len()].join(", ");
+                    let sql = format!(
+                        "INSERT OR REPLACE INTO windows ({}) VALUES ({})",
+                        cols_str, placeholders
+                    );
+                    match tx.prepare_cached(&sql) {
+                        Ok(mut stmt) => {
+                            for row in self.window_buf.drain(..) {
+                                if let Err(e) = stmt.execute(params_from_iter(row.iter())) {
+                                    if first_err.is_none() {
+                                        first_err = Some(format!("window insert failed: {}", e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(format!("window prepare failed: {}", e));
+                            }
+                        }
+                    }
+                }
+                if let Err(e) = tx.commit() {
+                    if first_err.is_none() {
+                        first_err = Some(format!("flush commit failed: {}", e));
                     }
                 }
             }
-            if !self.window_buf.is_empty() {
-                let cols_str = WINDOW_COLUMNS.join(", ");
-                let placeholders = vec!["?"; WINDOW_COLUMNS.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR REPLACE INTO windows ({}) VALUES ({})",
-                    cols_str, placeholders
-                );
-                if let Ok(mut stmt) = tx.prepare_cached(&sql) {
-                    for row in self.window_buf.drain(..) {
-                        let _ = stmt.execute(params_from_iter(row.iter()));
-                    }
-                }
+            Err(e) => {
+                first_err = Some(format!("flush transaction failed: {}", e));
             }
-            let _ = tx.commit();
+        }
+        if let Some(msg) = first_err {
+            self.log_error(&msg);
         }
     }
 
@@ -250,10 +369,13 @@ impl Storage {
         details: &Value,
     ) -> i64 {
         let det_str = serde_json::to_string(details).unwrap_or_else(|_| "{}".to_string());
-        let _ = self.conn.execute(
+        if let Err(e) = self.conn.execute(
             "INSERT INTO events(kind, severity, ts_start, ts_end, is_open, title, details) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
             rusqlite::params![kind, severity, ts, ts_end, title, det_str],
-        );
+        ) {
+            self.log_error(&format!("insert_event failed: {}", e));
+            return 0;
+        }
         self.conn.last_insert_rowid()
     }
 
@@ -267,10 +389,12 @@ impl Storage {
         details: &Value,
     ) {
         let det_str = serde_json::to_string(details).unwrap_or_else(|_| "{}".to_string());
-        let _ = self.conn.execute(
+        if let Err(e) = self.conn.execute(
             "UPDATE events SET ts_end=?1, is_open=?2, severity=?3, title=?4, details=?5 WHERE id=?6",
             rusqlite::params![ts_end, i32::from(is_open), severity, title, det_str, event_id],
-        );
+        ) {
+            self.log_error(&format!("update_event({}) failed: {}", event_id, e));
+        }
     }
 
     /// Thread-safe static helper that opens a read connection to load `(ts, raw)` training windows.
@@ -419,7 +543,7 @@ impl Storage {
     }
 
     pub fn query_samples(&self, t0: f64, t1: f64, max_rows: usize) -> Vec<MetricMap> {
-        let cols_sql = SAMPLE_COLUMNS.join(", ");
+        let cols_sql = self.sample_cols.join(", ");
         let sql = format!(
             "SELECT {} FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts",
             cols_sql
@@ -428,7 +552,7 @@ impl Storage {
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
             if let Ok(mut rows) = stmt.query(rusqlite::params![t0, t1]) {
                 while let Ok(Some(r)) = rows.next() {
-                    rows_vec.push(row_to_metric_map(r, &SAMPLE_COLUMNS));
+                    rows_vec.push(row_to_metric_map(r, &self.sample_cols));
                 }
             }
         }
@@ -458,21 +582,70 @@ impl Storage {
 
     pub fn prune(&mut self, samples_days: i64, windows_days: i64, events_days: i64) {
         let now = unix_now();
-        if let Ok(tx) = self.conn.transaction() {
-            let _ = tx.execute(
-                "DELETE FROM samples WHERE ts < ?1",
-                [now - (samples_days as f64) * 86400.0],
-            );
-            let _ = tx.execute(
-                "DELETE FROM windows WHERE ts < ?1",
-                [now - (windows_days as f64) * 86400.0],
-            );
-            let _ = tx.execute(
-                "DELETE FROM events WHERE ts_start < ?1 AND is_open = 0",
-                [now - (events_days as f64) * 86400.0],
-            );
-            let _ = tx.commit();
+        let mut err_msg: Option<String> = None;
+        match self.conn.transaction() {
+            Ok(tx) => {
+                if let Err(e) = tx.execute(
+                    "DELETE FROM samples WHERE ts < ?1",
+                    [now - (samples_days as f64) * 86400.0],
+                ) {
+                    err_msg = Some(format!("prune samples failed: {}", e));
+                }
+                if let Err(e) = tx.execute(
+                    "DELETE FROM windows WHERE ts < ?1",
+                    [now - (windows_days as f64) * 86400.0],
+                ) {
+                    if err_msg.is_none() {
+                        err_msg = Some(format!("prune windows failed: {}", e));
+                    }
+                }
+                if let Err(e) = tx.execute(
+                    "DELETE FROM events WHERE ts_start < ?1 AND is_open = 0",
+                    [now - (events_days as f64) * 86400.0],
+                ) {
+                    if err_msg.is_none() {
+                        err_msg = Some(format!("prune events failed: {}", e));
+                    }
+                }
+                if let Err(e) = tx.commit() {
+                    if err_msg.is_none() {
+                        err_msg = Some(format!("prune commit failed: {}", e));
+                    }
+                }
+            }
+            Err(e) => {
+                err_msg = Some(format!("prune transaction failed: {}", e));
+            }
         }
+        if let Some(msg) = err_msg {
+            self.log_error(&msg);
+        }
+    }
+}
+
+fn detect_sample_columns(conn: &Connection) -> Vec<&'static str> {
+    let mut have = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(samples)") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(name) = r.get::<_, String>(1) {
+                    have.insert(name);
+                }
+            }
+        }
+    }
+    if have.is_empty() {
+        return SAMPLE_COLUMNS.to_vec();
+    }
+    let cols: Vec<&'static str> = SAMPLE_COLUMNS
+        .iter()
+        .copied()
+        .filter(|c| have.contains(*c))
+        .collect();
+    if cols.is_empty() {
+        SAMPLE_COLUMNS.to_vec()
+    } else {
+        cols
     }
 }
 

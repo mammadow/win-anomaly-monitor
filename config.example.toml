@@ -40,6 +40,9 @@
 # ui_freeze_probe = true
 # ui_freeze_sec = 1.0
 # ui_probe_interval_sec = 0.5
+# About 1 s into a foreground/taskbar freeze, the frozen thread's wait chain,
+# kernel wait reason and call stack are captured and attached to the event.
+# ui_hang_capture = true
 
 # A process that isn't the app you're using, averaging this many logical
 # cores for this long, is reported as a background CPU hog.
@@ -57,6 +60,7 @@
 # Low-AV-heuristic options (only needed on strict AV hosts without exclusions):
 #   cmdline_attribution = false   # skips NtQueryInformationProcess(60) script lookups
 #   ui_probe_enabled = false      # skips SendMessageTimeoutW foreground/taskbar pings
+#   ui_hang_capture = false       # skips reading frozen threads' stacks (OpenProcess VM_READ)
 # cmdline_attribution = true
 
 # ── Notifications ─────────────────────────────────────────────────────
