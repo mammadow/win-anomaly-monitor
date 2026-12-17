@@ -512,6 +512,22 @@ impl Storage {
         out
     }
 
+    /// The newest `limit` events that started within `[t0, t1]`, newest first.
+    pub fn query_events_between(&self, t0: f64, t1: f64, limit: usize) -> Vec<EventRecord> {
+        let sql = "SELECT id, ts_start, ts_end, is_open, kind, severity, title, details FROM events WHERE ts_start >= ?1 AND ts_start <= ?2 ORDER BY ts_start DESC LIMIT ?3";
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(sql) {
+            if let Ok(mut rows) = stmt.query(rusqlite::params![t0, t1, limit as i64]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Some(ev) = parse_event_row(r) {
+                        out.push(ev);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn get_event(&self, event_id: i64) -> Option<EventRecord> {
         let sql = "SELECT id, ts_start, ts_end, is_open, kind, severity, title, details FROM events WHERE id = ?1";
         self.conn

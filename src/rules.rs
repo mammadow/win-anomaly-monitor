@@ -1,8 +1,13 @@
-//! All 9 resource & anomaly detectors (`AnomalyEpisodes`, `MemoryPressure`,
+//! All 10 resource & anomaly detectors (`AnomalyEpisodes`, `MemoryPressure`,
 //! `GpuThermal`, `GpuAwakeOnBattery`, `LowDiskSpace`, `UploadBurst`, `UiFreeze`,
-//! `BackgroundCpu`, `Leaks`) with episode recurrence coalescing and OLS leak trend fitting.
+//! `BackgroundCpu`, `Leaks`, `SystemCrash`) with episode recurrence coalescing and OLS leak
+//! trend fitting.
 
 use crate::config::MonitorConfig;
+use crate::crashlog::{
+    bugcheck_category, bugcheck_full_name, raptor_lake_microcode_outdated, Crash, PreCrashContext,
+    RAPTOR_LAKE_STABILITY_MICROCODE,
+};
 use crate::detector::AnomalyModel;
 use crate::events::{fmt_duration, Event, EventSink};
 use crate::features::{
@@ -12,6 +17,7 @@ use crate::processes::{ProcKey, ProcStats};
 use crate::responsiveness::Freeze;
 use crate::storage::EventRecord;
 use crate::winapi;
+use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -1998,7 +2004,420 @@ impl Leaks {
     }
 }
 
-/// Bundle of all 9 detectors for the live engine.
+// ── 10. SystemCrash (bugchecks & unexpected shutdowns from the System event log) ──
+
+fn fmt_local_ts(ts: f64) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Turns each crash found by `crashlog` into one `system_crash` event with a likely cause and
+/// what resmon saw in the minute before it. Stateless: `crashlog::CrashTracker` dedupes.
+#[derive(Default)]
+pub struct SystemCrash;
+
+impl SystemCrash {
+    /// Older crashes (found on a first scan of the log) are recorded without a toast.
+    pub const NOTIFY_WITHIN_SEC: f64 = 24.0 * 3600.0;
+
+    pub fn report(
+        &mut self,
+        ctx: &mut impl MonitorContext,
+        crash: &Crash,
+        pre: &PreCrashContext,
+        now: f64,
+    ) -> Event {
+        let (sev, title, details) = Self::describe(crash, pre);
+        let ts = details["crash_ts"].as_f64().unwrap_or(crash.boot_ts);
+        let notify = now - crash.boot_ts <= Self::NOTIFY_WITHIN_SEC;
+        ctx.with_events(|es| {
+            let mut ev = es.open("system_crash", &sev, &title, ts, details, notify);
+            es.close(&mut ev, ts, None, None, None);
+            ev
+        })
+    }
+
+    /// `(severity, title, details)` for `crash`.
+    pub fn describe(crash: &Crash, pre: &PreCrashContext) -> (String, String, Value) {
+        let last_ts = pre
+            .samples
+            .last()
+            .map(|s| get_metric(s, "ts"))
+            .filter(|t| t.is_finite());
+        let (ts, time_source) = match (crash.crash_ts, last_ts) {
+            (Some(t), _) => (t.min(crash.boot_ts), "eventlog_6008"),
+            (None, Some(l)) => (l, "last_sample"),
+            (None, None) => (crash.boot_ts, "boot"),
+        };
+        let (cause, cause_text, factors) = Self::classify_cause(crash, pre, ts);
+        let (last_seen, last_seen_text) = Self::last_seen(pre, ts);
+
+        let head = if crash.is_bugcheck() {
+            format!("Blue screen {}", crash.label())
+        } else {
+            "Unexpected shutdown (no bugcheck)".to_string()
+        };
+        let title = format!(
+            "{} at {} — likely cause: {}; {}",
+            head,
+            fmt_local_ts(ts),
+            cause_text,
+            last_seen_text
+        );
+
+        let code = crash.bugcheck.filter(|&c| c != 0);
+        let events_before: Vec<Value> = pre
+            .events_before
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "kind": e.kind,
+                    "severity": e.severity,
+                    "offset_sec": round1(e.ts - ts),
+                    "title": e.title.chars().take(160).collect::<String>(),
+                })
+            })
+            .collect();
+        let details = json!({
+            "bugcheck": crash.is_bugcheck(),
+            "bugcheck_code": code,
+            "bugcheck_hex": code.map(|c| format!("0x{:X}", c)),
+            "bugcheck_name": code.and_then(bugcheck_full_name),
+            "bugcheck_params": code.map(|_| {
+                crash.params.iter().map(|p| format!("0x{:X}", p)).collect::<Vec<_>>()
+            }),
+            "hung_processor": crash.hung_processor(),
+            "dump_path": crash.dump_path,
+            "report_id": crash.report_id,
+            "crash_ts": ts,
+            "crash_time": fmt_local_ts(ts),
+            "crash_time_source": time_source,
+            "boot_ts": crash.boot_ts,
+            "boot_time": fmt_local_ts(crash.boot_ts),
+            "sleep_in_progress": crash.sleep_state,
+            "power_button": crash.power_button,
+            "cause": cause,
+            "cause_explanation": cause_text,
+            "factors": factors,
+            "last_seen": last_seen,
+            "events_before": events_before,
+            "cpu": pre.cpu,
+            "event_log": {
+                "kernel_power_41": crash.has_kernel_power,
+                "unexpected_shutdown_6008": crash.has_unexpected_shutdown,
+                "wer_1001": crash.has_wer,
+                "record_ids": crash.record_ids,
+            },
+        });
+        ("critical".to_string(), title, details)
+    }
+
+    fn classify_cause(
+        crash: &Crash,
+        pre: &PreCrashContext,
+        crash_ts: f64,
+    ) -> (String, String, Vec<&'static str>) {
+        let code = crash.bugcheck.unwrap_or(0);
+        let cause = if crash.is_bugcheck() {
+            bugcheck_category(code)
+        } else {
+            "unexpected_shutdown"
+        };
+        let p = crash.params;
+        let base = match cause {
+            "cpu_watchdog" => format!(
+                "logical CPU {} stopped answering clock interrupts (hung processor: CPU/firmware instability or a driver spinning with interrupts off)",
+                p[3]
+            ),
+            "hardware_error" => "uncorrectable hardware error reported by the CPU/chipset (machine check in a core, cache, memory controller or PCIe link), typically unstable voltage/clocks, heat or failing hardware".to_string(),
+            "dpc_watchdog" if code == 0x133 && p[0] == 1 => {
+                "kernel driver DPCs ran too long in total (DPC watchdog)".to_string()
+            }
+            "dpc_watchdog" if code == 0x133 => {
+                "a single kernel driver DPC/ISR ran past its time limit (DPC watchdog)".to_string()
+            }
+            "dpc_watchdog" => "a kernel watchdog caught a driver stuck on a CPU".to_string(),
+            "gpu_driver" => {
+                "graphics driver / GPU scheduler failure (dxgkrnl with the Intel or NVIDIA driver)"
+                    .to_string()
+            }
+            "driver_power" => "a driver did not finish a power transition (sleep/wake or device power state) in time".to_string(),
+            "driver_fault" => {
+                "a kernel driver touched invalid memory or raised an unhandled exception"
+                    .to_string()
+            }
+            "memory_corruption" => {
+                "kernel memory corruption (a faulty driver, or unstable/failing RAM)".to_string()
+            }
+            "storage_io" => "the kernel could not read data back from disk (storage driver, SSD or file-system error)".to_string(),
+            "critical_process" => {
+                "a process Windows cannot run without (csrss, wininit, smss, services) died"
+                    .to_string()
+            }
+            "manual" => {
+                "crash triggered on purpose (keyboard crash dump, NotMyFault or a debugger)"
+                    .to_string()
+            }
+            "unexpected_shutdown" => "power was cut or the machine was forced off without a bugcheck (hard hang, held power button, or power/battery loss)".to_string(),
+            _ => format!("bugcheck {} (the dump names the faulting module)", crash.label()),
+        };
+        let mut reasons = vec![base];
+        let mut factors = Vec::new();
+
+        if crash.power_button {
+            factors.push("power_button");
+            reasons.push(
+                "the power button was pressed before the restart (forced power-off)".to_string(),
+            );
+        }
+        if crash.sleep_state != 0 {
+            factors.push("sleep_transition");
+            reasons.push(format!(
+                "it happened while the system was entering sleep or hibernation (SleepInProgress = {})",
+                crash.sleep_state
+            ));
+        }
+
+        let ac: Vec<bool> = pre
+            .samples
+            .iter()
+            .map(|s| get_metric(s, "on_ac"))
+            .filter(|v| v.is_finite())
+            .map(|v| v >= 0.5)
+            .collect();
+        if ac.windows(2).any(|w| w[0] != w[1]) {
+            factors.push("power_source_change");
+            reasons.push(
+                "the power source switched between AC and battery in the minute before".to_string(),
+            );
+        }
+        let battery = pre
+            .samples
+            .iter()
+            .rev()
+            .map(|s| get_metric(s, "battery_pct"))
+            .find(|v| v.is_finite());
+        if !crash.is_bugcheck() && ac.last() == Some(&false) {
+            if let Some(b) = battery.filter(|&b| b <= 5.0) {
+                factors.push("battery_empty");
+                reasons.push(format!(
+                    "it was running on battery at {:.0}%: the battery likely ran out",
+                    b
+                ));
+            }
+        }
+
+        if let Some(e) = pre
+            .events_before
+            .iter()
+            .rev()
+            .find(|e| e.kind == "dpc_storm")
+        {
+            factors.push("dpc_storm_before");
+            reasons.push(format!(
+                "a kernel DPC/ISR storm was recorded {} before",
+                fmt_duration(crash_ts - e.ts)
+            ));
+        }
+        let freezes: Vec<&EventRecord> = pre
+            .events_before
+            .iter()
+            .filter(|e| e.kind == "ui_freeze")
+            .collect();
+        if let Some(latest) = freezes.last() {
+            factors.push("ui_freezes_before");
+            reasons.push(format!(
+                "{} UI freeze event(s) in the 5 min before (latest {} before)",
+                freezes.len(),
+                fmt_duration(crash_ts - latest.ts)
+            ));
+        }
+        if pre
+            .events_before
+            .iter()
+            .any(|e| e.kind == "memory_pressure")
+        {
+            factors.push("memory_pressure_before");
+            reasons.push("memory pressure was active just before".to_string());
+        }
+
+        if matches!(cause, "cpu_watchdog" | "hardware_error") {
+            if let Some(cpu) = pre
+                .cpu
+                .as_ref()
+                .filter(|c| raptor_lake_microcode_outdated(c))
+            {
+                factors.push("old_microcode");
+                reasons.push(format!(
+                    "CPU microcode {} predates Intel's Raptor Lake stability updates (0x{:X} and later)",
+                    cpu["microcode"].as_str().unwrap_or("?"),
+                    RAPTOR_LAKE_STABILITY_MICROCODE
+                ));
+            }
+        }
+
+        (cause.to_string(), reasons.join("; plus "), factors)
+    }
+
+    /// Summary of the samples (or windows) and `state.json` activity before the crash.
+    fn last_seen(pre: &PreCrashContext, crash_ts: f64) -> (Value, String) {
+        let rows = &pre.samples;
+        let act = pre.activity.as_ref();
+        if rows.is_empty() && act.is_none() {
+            return (
+                Value::Null,
+                "resmon recorded nothing in the 10 min before it".to_string(),
+            );
+        }
+        let vals = |col: &str| -> Vec<f64> {
+            rows.iter()
+                .map(|s| get_metric(s, col))
+                .filter(|v| v.is_finite())
+                .collect()
+        };
+        let last = |col: &str| -> Option<f64> {
+            rows.iter()
+                .rev()
+                .map(|s| get_metric(s, col))
+                .find(|v| v.is_finite())
+        };
+        let max_of = |v: &[f64]| v.iter().copied().reduce(f64::max);
+        let mean_of = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+        let mean_max = |v: &[f64]| match (mean_of(v), max_of(v)) {
+            (Some(m), Some(x)) => json!({ "mean": round1(m), "max": round1(x) }),
+            _ => Value::Null,
+        };
+
+        let cpu = vals("cpu_pct");
+        let dpc_isr: Vec<f64> = rows
+            .iter()
+            .filter_map(|s| {
+                let parts: Vec<f64> = [get_metric(s, "dpc_pct"), get_metric(s, "isr_pct")]
+                    .into_iter()
+                    .filter(|v| v.is_finite())
+                    .collect();
+                (!parts.is_empty()).then(|| parts.iter().sum())
+            })
+            .collect();
+        let ram = last("ram_pct");
+        let on_ac = last("on_ac").map(|v| v >= 0.5);
+        let battery = last("battery_pct");
+        let gpu_awake = last("gpu_awake").map(|v| v >= 0.5);
+        let last_ts = rows
+            .last()
+            .map(|s| get_metric(s, "ts"))
+            .filter(|t| t.is_finite());
+        let first_ts = rows
+            .first()
+            .map(|s| get_metric(s, "ts"))
+            .filter(|t| t.is_finite());
+
+        let names = |key: &str, unit: fn(&Value) -> String| -> Vec<String> {
+            act.and_then(|a| a[key].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(3)
+                        .filter_map(|p| {
+                            if let Some(s) = p.as_str() {
+                                return Some(s.to_string());
+                            }
+                            let n = p["name"].as_str()?;
+                            Some(format!("{}{}", n, unit(p)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let top_cpu = names("top_cpu", |p| {
+            format!(" ({:.1} cores)", p["cores"].as_f64().unwrap_or(0.0))
+        });
+        let top_mem = names("top_memory", |p| {
+            format!(" ({} MB)", p["private_mb"].as_i64().unwrap_or(0))
+        });
+        let gpu_clients = names("gpu_clients", |_| String::new());
+        let foreground = act
+            .and_then(|a| a["foreground"].as_str())
+            .filter(|s| !s.is_empty());
+
+        let mut parts = Vec::new();
+        if let (Some(m), Some(x)) = (mean_of(&cpu), max_of(&cpu)) {
+            parts.push(format!("CPU {:.0}% (peak {:.0}%)", m, x));
+        }
+        if let Some(r) = ram {
+            parts.push(format!("RAM {:.0}%", r));
+        }
+        match (on_ac, battery) {
+            (Some(true), _) => parts.push("on AC".to_string()),
+            (Some(false), Some(b)) => parts.push(format!("on battery {:.0}%", b)),
+            (Some(false), None) => parts.push("on battery".to_string()),
+            _ => {}
+        }
+        if let Some(g) = gpu_awake {
+            parts.push(if g { "dGPU awake" } else { "dGPU asleep" }.to_string());
+        }
+        if let (Some(m), Some(x)) = (mean_of(&dpc_isr), max_of(&dpc_isr)) {
+            parts.push(format!("DPC/ISR {:.1}% (peak {:.1}%)", m, x));
+        }
+        if let Some(fg) = foreground {
+            parts.push(format!("foreground {}", fg));
+        }
+        if let Some(top) = top_cpu.first() {
+            parts.push(format!("top CPU {}", top));
+        }
+        let gap = last_ts.map(|l| crash_ts - l);
+        let when = match gap {
+            Some(g) if g > 30.0 => format!("last seen {} before", fmt_duration(g)),
+            _ => "last seen".to_string(),
+        };
+        let text = if parts.is_empty() {
+            format!("{}: no metrics", when)
+        } else {
+            format!("{}: {}", when, parts.join(", "))
+        };
+
+        let summary = json!({
+            "source": if rows.is_empty() { "state.json" } else { pre.source.as_str() },
+            "samples": rows.len(),
+            "span_sec": match (first_ts, last_ts) {
+                (Some(a), Some(b)) => Some(round1(b - a)),
+                _ => None,
+            },
+            "last_sample_ts": last_ts,
+            "last_sample_time": last_ts.map(fmt_local_ts),
+            "gap_sec": gap.map(round1),
+            "cpu_pct": mean_max(&cpu),
+            "core_max_pct": max_of(&vals("core_max_pct")).map(round1),
+            "dpc_isr_pct": mean_max(&dpc_isr),
+            "dpc_max_core_pct": max_of(&vals("dpc_max_core_pct")).map(round1),
+            "ram_pct": ram.map(round1),
+            "commit_pct": last("commit_pct").map(round1),
+            "hard_faults_ps": max_of(&vals("hard_faults_ps")).map(round1),
+            "on_ac": on_ac,
+            "battery_pct": battery.map(round1),
+            "battery_rate_w": last("battery_rate_w").map(round1),
+            "gpu_awake": gpu_awake,
+            "gpu_util_pct": max_of(&vals("gpu_util_pct")).map(round1),
+            "gpu_temp_c": max_of(&vals("gpu_temp_c")).map(round1),
+            "cpu_mhz": last("cpu_mhz").map(round1),
+            "user_active": last("user_active").map(|v| v >= 0.5),
+            "foreground": foreground,
+            "top_cpu": top_cpu,
+            "top_memory": top_mem,
+            "gpu_clients": gpu_clients,
+        });
+        (summary, text)
+    }
+}
+
+/// Bundle of all 10 detectors for the live engine.
 pub struct RuleEngine {
     pub anomaly: AnomalyEpisodes,
     pub mem_pressure: MemoryPressure,
@@ -2009,6 +2428,7 @@ pub struct RuleEngine {
     pub ui_freeze: UiFreeze,
     pub bg_cpu: BackgroundCpu,
     pub leaks: Leaks,
+    pub system_crash: SystemCrash,
 }
 
 impl RuleEngine {
@@ -2023,6 +2443,7 @@ impl RuleEngine {
             ui_freeze: UiFreeze::new(),
             bg_cpu: BackgroundCpu::new(),
             leaks: Leaks::new(recent_leak_events),
+            system_crash: SystemCrash,
         }
     }
 

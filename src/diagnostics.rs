@@ -271,7 +271,7 @@ pub fn build_event_context(
     }))
 }
 
-/// Deterministic offline root-cause analyzer covering all 10 event kinds.
+/// Deterministic offline root-cause analyzer covering all event kinds.
 pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
     let ev = &ctx["event"];
     let d = &ev["details"];
@@ -467,6 +467,194 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                         "If `{}` freezes repeatedly, check its extensions/plugins or add it to `ignore_processes` in `config.toml` if expected during heavy loads.",
                         proc_name
                     ));
+                }
+            }
+        }
+        "system_crash" => {
+            let cause = d["cause"].as_str().unwrap_or("unexpected_shutdown");
+            let is_bugcheck = d["bugcheck"].as_bool().unwrap_or(false);
+            let when = d["crash_time"].as_str().unwrap_or("");
+            if is_bugcheck {
+                root_cause.push(format!(
+                    "Windows stopped with bugcheck {} {} at {}.",
+                    d["bugcheck_hex"].as_str().unwrap_or("?"),
+                    d["bugcheck_name"].as_str().unwrap_or(""),
+                    when
+                ));
+            } else {
+                root_cause.push(format!(
+                    "Windows restarted at {} without a clean shutdown and recorded no bugcheck (the session ended around {}).",
+                    d["boot_time"].as_str().unwrap_or("?"),
+                    when
+                ));
+            }
+            if let Some(expl) = d["cause_explanation"].as_str() {
+                root_cause.push(format!("Likely cause: {}.", expl));
+            }
+
+            if let Some(params) = d["bugcheck_params"].as_array() {
+                let p: Vec<&str> = params.iter().filter_map(|v| v.as_str()).collect();
+                evidence.push(format!("Bugcheck parameters: {}.", p.join(", ")));
+            }
+            let hung_cpu = d["hung_processor"].as_u64();
+            if let Some(n) = hung_cpu {
+                evidence.push(format!("Hung processor (parameter 4): logical CPU {}.", n));
+            }
+            match d["dump_path"].as_str() {
+                Some(p) => evidence.push(format!(
+                    "Dump file: {} (reading it needs an elevated WinDbg).",
+                    p
+                )),
+                None if is_bugcheck => evidence.push(
+                    "WER reported no dump file (dump writing failed or is turned off).".to_string(),
+                ),
+                None => {}
+            }
+            let ls = &d["last_seen"];
+            if ls.is_object() {
+                let mut parts = Vec::new();
+                if let Some(c) = ls["cpu_pct"].as_object() {
+                    parts.push(format!(
+                        "CPU mean {:.0}% / max {:.0}%",
+                        c.get("mean").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        c.get("max").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    ));
+                }
+                if let Some(r) = ls["ram_pct"].as_f64() {
+                    parts.push(format!("RAM {:.0}%", r));
+                }
+                if let Some(x) = ls["dpc_isr_pct"]["max"].as_f64() {
+                    parts.push(format!("DPC/ISR max {:.1}%", x));
+                }
+                match ls["on_ac"].as_bool() {
+                    Some(true) => parts.push("on AC".to_string()),
+                    Some(false) => parts.push(match ls["battery_pct"].as_f64() {
+                        Some(b) => format!("on battery ({:.0}%)", b),
+                        None => "on battery".to_string(),
+                    }),
+                    None => {}
+                }
+                if let Some(g) = ls["gpu_awake"].as_bool() {
+                    parts.push(if g { "dGPU awake" } else { "dGPU asleep" }.to_string());
+                }
+                if let Some(fg) = ls["foreground"].as_str() {
+                    parts.push(format!("foreground {}", fg));
+                }
+                let top: Vec<&str> = ls["top_cpu"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                if !top.is_empty() {
+                    parts.push(format!("top CPU {}", top.join(", ")));
+                }
+                evidence.push(format!(
+                    "Last seen by resmon ({} {}, {}s before the crash): {}.",
+                    ls["samples"].as_u64().unwrap_or(0),
+                    ls["source"].as_str().unwrap_or("samples"),
+                    ls["gap_sec"].as_f64().unwrap_or(0.0).round(),
+                    if parts.is_empty() {
+                        "no metrics".to_string()
+                    } else {
+                        parts.join(", ")
+                    }
+                ));
+            } else {
+                evidence.push("resmon recorded nothing in the 10 minutes before the crash (it was not running, or the system was asleep).".to_string());
+            }
+            if let Some(evs) = d["events_before"].as_array().filter(|a| !a.is_empty()) {
+                let list: Vec<String> = evs
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "#{} {} ({:+.0}s)",
+                            e["id"].as_i64().unwrap_or(0),
+                            e["kind"].as_str().unwrap_or(""),
+                            e["offset_sec"].as_f64().unwrap_or(0.0)
+                        )
+                    })
+                    .collect();
+                evidence.push(format!(
+                    "Events in the 5 minutes before: {}.",
+                    list.join(", ")
+                ));
+            }
+            if let Some(name) = d["cpu"]["name"].as_str() {
+                evidence.push(format!(
+                    "CPU: {} (microcode {}).",
+                    name,
+                    d["cpu"]["microcode"].as_str().unwrap_or("unknown")
+                ));
+            }
+
+            let factors: Vec<&str> = d["factors"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            match cause {
+                "cpu_watchdog" => {
+                    let n = hung_cpu
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "N".to_string());
+                    actions.push(format!(
+                        "A minidump rarely holds the hung CPU's state. With a kernel memory dump (System Properties → Advanced → Startup and Recovery), WinDbg `!analyze -v`, then `~{}s` and `k`, shows what logical CPU {} was running.",
+                        n, n
+                    ));
+                    actions.push("Update the BIOS from the laptop vendor (CPU microcode, ACPI/EC firmware) and undo any CPU tuning (undervolt or overclock in XTU, ThrottleStop or the vendor's gaming app). 0x101 at light load points to CPU/firmware instability more than to load.".to_string());
+                    if factors.contains(&"old_microcode") {
+                        actions.push(format!(
+                            "The loaded microcode ({}) is older than Intel's Raptor Lake stability microcode (0x129 and later); only a BIOS update from the vendor brings it.",
+                            d["cpu"]["microcode"].as_str().unwrap_or("?")
+                        ));
+                    }
+                    actions.push("Compare the hung CPU index across crashes: the same index every time points at one physical core (hardware); changing indices point at firmware, power delivery or a driver.".to_string());
+                }
+                "hardware_error" => {
+                    actions.push("In Event Viewer → Windows Logs → System, look for WHEA-Logger events at the crash time (ids 18, 19, 47): they name the failing unit (processor core, cache, bus/interconnect, PCIe device, memory).".to_string());
+                    actions.push("Reset CPU/RAM tuning (undervolt, overclock, XMP) to defaults, check temperatures under load, and update the BIOS (CPU microcode).".to_string());
+                    if factors.contains(&"old_microcode") {
+                        actions.push(format!(
+                            "The loaded microcode ({}) is older than Intel's Raptor Lake stability microcode (0x129 and later); only a BIOS update from the vendor brings it.",
+                            d["cpu"]["microcode"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
+                "dpc_watchdog" => {
+                    actions.push("Run `!analyze -v` on the dump: for 0x133 it names the driver whose DPC ran too long.".to_string());
+                    actions.push("Update storage (NVMe / Intel RST), network (Wi-Fi/Ethernet), GPU and audio drivers; `dpc_storm` events before the crash show whether interrupt load was building up.".to_string());
+                }
+                "gpu_driver" => {
+                    actions.push("Clean-install current graphics drivers for both GPUs (Intel iGPU and NVIDIA dGPU) from the vendors: display-stack bugchecks (0x116/0x117/0x119/0x10E/0x113) come from dxgkrnl and the GPU driver.".to_string());
+                    actions.push("If crashes follow dGPU wake/sleep or display mode changes, check `ui_freeze` and GPU events just before it and try a fixed refresh rate / dGPU-only (MUX) mode to see whether the switching is the trigger.".to_string());
+                }
+                "driver_power" => {
+                    actions.push("Run `!analyze -v` on the dump: for 0x9F it names the device whose driver held the power request.".to_string());
+                    actions.push("Update chipset, Intel Management Engine, Wi-Fi/Bluetooth and GPU drivers; as a workaround turn off Fast Startup and USB selective suspend.".to_string());
+                }
+                "driver_fault" => {
+                    actions.push("Run `!analyze -v` on the dump in WinDbg: `MODULE_NAME` / `IMAGE_NAME` names the faulting driver; update or remove it (recent drivers, anti-cheat, VPN and security software are frequent culprits).".to_string());
+                    actions.push("If the faulting module differs between crashes, suspect memory instead: test RAM with `mdsched.exe` or MemTest86.".to_string());
+                }
+                "memory_corruption" => {
+                    actions.push("Test RAM (Windows Memory Diagnostic `mdsched.exe` or MemTest86) with XMP/EXPO turned off.".to_string());
+                    actions.push("If RAM passes, run Driver Verifier on non-Microsoft drivers (`verifier`, then `verifier /reset` afterwards) to catch the driver that corrupts memory.".to_string());
+                }
+                "storage_io" => {
+                    actions.push("Check SSD health (vendor tool, or `Get-PhysicalDisk | Get-StorageReliabilityCounter` in PowerShell), update NVMe firmware and the storage driver, then run `chkdsk C: /scan`.".to_string());
+                }
+                "critical_process" => {
+                    actions.push("Run `sfc /scannow` and `DISM /Online /Cleanup-Image /RestoreHealth`; check the Application log around the crash time for the process that died.".to_string());
+                    actions.push("Run a full malware scan: security software that is tampered with, or malware, can kill critical processes.".to_string());
+                }
+                "manual" => {
+                    actions
+                        .push("This crash was triggered on purpose; nothing to fix.".to_string());
+                }
+                "unexpected_shutdown" => {
+                    actions.push("No bugcheck was written: the machine lost power or was forced off. If you held the power button because it had frozen, investigate the freeze (the `ui_freeze` / `dpc_storm` events and last-seen metrics above).".to_string());
+                    actions.push("Otherwise check the charger and battery (sudden power loss) and temperatures (thermal shutdown).".to_string());
+                }
+                _ => {
+                    actions.push("Run `!analyze -v` on the dump in WinDbg to identify the faulting driver or component.".to_string());
                 }
             }
         }
@@ -1093,6 +1281,21 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
                 "dwm",
             ],
         ),
+        (
+            "system_crash",
+            &[
+                "crash",
+                "bsod",
+                "blue screen",
+                "bugcheck",
+                "bug check",
+                "reboot",
+                "restart",
+                "shutdown",
+                "shut down",
+                "watchdog",
+            ],
+        ),
         ("dpc_storm", &["dpc", "isr", "interrupt", "driver", "audio"]),
         (
             "memory_pressure",
@@ -1242,6 +1445,38 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
 
     let mut findings = Vec::new();
     let mut actions = Vec::new();
+
+    if let Some(crashes) = by_kind.get("system_crash") {
+        let list: Vec<String> = crashes
+            .iter()
+            .take(4)
+            .map(|e| {
+                let what = match (
+                    e.details["bugcheck_hex"].as_str(),
+                    e.details["bugcheck_name"].as_str(),
+                ) {
+                    (Some(hex), Some(name)) => format!("{} {}", hex, name),
+                    (Some(hex), None) => hex.to_string(),
+                    _ => "unexpected shutdown".to_string(),
+                };
+                format!("{} at {}", what, fmt_ts(e.ts))
+            })
+            .collect();
+        findings.push(json!({
+            "severity": "critical",
+            "category": "system_crash",
+            "summary": format!(
+                "{} system crash(es): {}",
+                crashes.len(),
+                list.join(", ")
+            ),
+            "event_id": crashes[0].id,
+        }));
+        actions.push(format!(
+            "Run `resmon explain {}` for the latest crash's likely cause and next steps.",
+            crashes[0].id
+        ));
+    }
 
     if let Some(hleaks) = by_kind.get("handle_leak") {
         let mut by_proc: HashMap<String, &EventRecord> = HashMap::new();

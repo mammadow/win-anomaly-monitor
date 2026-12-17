@@ -27,6 +27,9 @@
   - **Windows Service Mapping**: Queries SCM (`EnumServicesStatusExW`) to map `svchost.exe` PIDs to their active Windows service names (e.g., `svchost.exe [SysMain, wuauserv]`).
   - **Hard Page Fault Tracking (`HardFaultCount`)**: Captures per-process and system-wide hard page faults/sec (`hard_faults_ps`) at zero extra syscall cost to separate true swap/pagefile thrashing from normal file I/O.
   - **Kernel Driver Enumeration**: Lists loaded third-party `.sys` kernel drivers during `dpc_storm` incidents.
+- **💥 Blue-Screen & Unexpected-Shutdown Detection (`system_crash`)**:
+  - At startup (and every 10 min) reads Kernel-Power 41, EventLog 6008 and WER 1001 from the System event log (`wevtapi`, no elevation) and records each crash once: bugcheck code and name (e.g. `0x101 CLOCK_WATCHDOG_TIMEOUT`), the four parameters, the hung CPU for 0x101, the dump path and the crash time.
+  - Adds what resmon saw in the minute before (CPU, RAM, AC/battery, dGPU state, DPC/ISR, foreground and top processes from the last `state.json`), events in the 5 minutes before, and the CPU microcode revision; `explain` gives cause-specific next steps.
 - **🚀 AVX2 SIMD + Rayon Multi-Core kNN Calibration**:
   - Uses runtime-detected 256-bit **AVX2 SIMD** across all 16 scaled features, Rayon multi-core parallelization, binary-search timestamp windowing, and lockstep `tune` grid evaluation (~73× faster full-history grid replay).
 - **🔕 Smart Episode Recurrence Coalescing & Native Win32 Notifications**:
@@ -109,11 +112,12 @@ cargo build --release
  ┌───────────────────────────────────────────────────────────────────────────────┐
  │                       ANALYTICS & STORAGE (SQLite WAL)                        │
  ├──────────────────────────────────────────┬────────────────────────────────────┤
- │ 10-Second Windows & Rayon kNN Detector   │ 9 Rule Detectors + Coalescing      │
+ │ 10-Second Windows & Rayon kNN Detector   │ 10 Rule Detectors + Coalescing     │
  │ • 16-D meaningful-unit scaling           │ • UI Freezes & Kernel DPC Storms   │
  │ • Directional excess LOF scoring         │ • Memory & Handle Leaks (OLS R²≥.8)│
  │ • Background thread retraining           │ • Memory Pressure + Swap Thrashing │
  │ • Atomic `data/model.bin` persistence    │ • Thermal, Battery Drain, Uploads  │
+ │                                          │ • Blue Screens & Unexpected Reboots│
  └──────────────────────────────────────────┴────────────────────────────────────┘
                                             │
                                             ▼
@@ -144,7 +148,8 @@ cargo build --release
 │   ├── responsiveness.rs      # HighQoS in-process UI & DWM responsiveness probe + StallTracker
 │   ├── features.rs            # 16 ML features, 10 s WindowAggregator, unit scaling
 │   ├── detector.rs            # Rayon parallel LOF-style kNN anomaly model & background Trainer
-│   ├── rules.rs               # All 9 detectors, recurrence coalescing, OLS leak regression
+│   ├── rules.rs               # All 10 detectors, recurrence coalescing, OLS leak regression
+│   ├── crashlog.rs            # Bugcheck / unexpected-shutdown records from the System event log
 │   ├── storage.rs             # Bundled SQLite WAL storage (schema v3 compatible)
 │   ├── events.rs              # Event lifecycle, JSONL writer, native Win32 NIF_INFO notifier
 │   ├── diagnostics.rs         # Forensic RCA engine, NL Q&A, health audit, LLM client

@@ -1,7 +1,8 @@
 //! Main 1 Hz monitoring engine (`Monitor`), single-instance lock (`InstanceLock`),
-//! and atomic `state.json` writer.
+//! atomic `state.json` writer, and crash (bugcheck) detection at startup.
 
 use crate::config::MonitorConfig;
+use crate::crashlog::{self, CrashTracker, LogEvent};
 use crate::detector::{AnomalyModel, Trainer};
 use crate::events::{EventManager, EventSink, LiveEventSink};
 use crate::features::{get_metric, get_metric_or, MetricMap, WindowAggregator};
@@ -194,11 +195,20 @@ pub struct Monitor {
     next_flush: f64,
     next_train: f64,
     next_prune: f64,
+    crash_tracker: CrashTracker,
+    next_crash_check: f64,
+    crash_log_error: Option<String>,
+    /// `state.json` as the previous session left it (read before the first tick replaces it):
+    /// its `activity` is the "top / foreground process" seen just before a crash.
+    pre_crash_state: Option<Value>,
 }
 
 impl Monitor {
     pub const FLUSH_EVERY_SEC: f64 = 10.0;
     pub const PRUNE_EVERY_SEC: f64 = 3600.0;
+    /// Re-read the System log for new crash records this often (a bugcheck's WER dump record
+    /// can land minutes after boot).
+    pub const CRASH_CHECK_EVERY_SEC: f64 = 600.0;
 
     pub fn new(cfg: MonitorConfig) -> Result<Self, String> {
         let storage = Storage::new(&cfg.db_path())?;
@@ -211,6 +221,7 @@ impl Monitor {
         if let Some(saved) = storage.get_notifications_enabled() {
             events.notifier.enabled = saved;
         }
+        let crash_tracker = CrashTracker::load(&storage);
         let trainer = Trainer::new(&cfg.data_dir);
         let model = trainer.load_saved(cfg.retrain_interval_min * 60.0 * 4.0);
 
@@ -261,6 +272,10 @@ impl Monitor {
             next_flush: 0.0,
             next_train,
             next_prune: 0.0,
+            crash_tracker,
+            next_crash_check: 0.0,
+            crash_log_error: None,
+            pre_crash_state: None,
         })
     }
 
@@ -289,6 +304,11 @@ impl Monitor {
                 self.core.events.notifier.enabled,
             ));
         }
+
+        // Crashes since the last run, before the first tick replaces the `state.json` the
+        // crashed session left behind.
+        self.load_pre_crash_state();
+        self.check_crashes(unix_now());
 
         let now = unix_now();
         self.started_at = now;
@@ -471,6 +491,10 @@ impl Monitor {
             self.maybe_train(now);
         }
 
+        if now >= self.next_crash_check {
+            self.check_crashes(now);
+        }
+
         if now >= self.next_prune {
             self.next_prune = now + Self::PRUNE_EVERY_SEC;
             self.core.storage.prune(
@@ -479,6 +503,68 @@ impl Monitor {
                 self.core.cfg.retain_events_days,
             );
         }
+    }
+
+    /// Keep the `state.json` left by the previous session so a crash found later (once its
+    /// WER dump record appears) can still report what was running just before it.
+    pub fn load_pre_crash_state(&mut self) {
+        self.pre_crash_state = read_state_file(&self.core.cfg.state_path());
+    }
+
+    /// Read new Kernel-Power 41 / EventLog 6008 / WER 1001 records from the System log and
+    /// report each crash once. Returns the number of crashes reported.
+    pub fn check_crashes(&mut self, now: f64) -> usize {
+        self.next_crash_check = now + Self::CRASH_CHECK_EVERY_SEC;
+        let lookback_days = self.core.cfg.retain_events_days.max(1) as f64;
+        let since = self.crash_tracker.query_since(now, lookback_days);
+        match crashlog::query_system_log(since) {
+            Ok(events) => {
+                self.crash_log_error = None;
+                self.ingest_crash_events(&events, now)
+            }
+            Err(e) => {
+                if self.crash_log_error.as_deref() != Some(e.as_str()) {
+                    append_monitor_log(
+                        &self.core.cfg.data_dir,
+                        "WARN",
+                        &format!("Crash detection: cannot read the System event log: {}", e),
+                    );
+                    self.crash_log_error = Some(e);
+                }
+                0
+            }
+        }
+    }
+
+    /// Group System-log crash records, report the crashes not reported before (oldest first)
+    /// as `system_crash` events, and remember them in `meta`.
+    pub fn ingest_crash_events(&mut self, events: &[LogEvent], now: f64) -> usize {
+        let crashes = crashlog::group_crashes(events);
+        let ready = self.crash_tracker.pending(&crashes, now);
+        if ready.is_empty() {
+            return 0;
+        }
+        let cpu = crashlog::cpu_identity();
+        for crash in &ready {
+            let mut pre = crashlog::gather_pre_crash(
+                &self.core.storage,
+                crash,
+                self.pre_crash_state.as_ref(),
+            );
+            pre.cpu = cpu.clone();
+            let ev = self
+                .rules
+                .system_crash
+                .report(&mut self.core, crash, &pre, now);
+            self.crash_tracker
+                .mark_reported(&mut self.core.storage, crash);
+            append_monitor_log(
+                &self.core.cfg.data_dir,
+                "WARN",
+                &format!("Recorded event #{}: {}", ev.id, ev.title),
+            );
+        }
+        ready.len()
     }
 
     fn maybe_train(&mut self, now: f64) {

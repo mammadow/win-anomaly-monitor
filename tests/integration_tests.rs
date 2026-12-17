@@ -1192,3 +1192,286 @@ fn test_window_stall_lock_suppression_s0ix_sleep_and_commit_starvation() {
     drop(st);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `TimeCreated SystemTime` text for a unix time, as `EvtRender` writes it.
+fn evt_time(t: f64) -> String {
+    chrono::DateTime::from_timestamp_millis((t * 1000.0) as i64)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
+}
+
+/// Hex `SYSTEMTIME` (UTC) for a unix time, as in EventLog 6008's binary payload.
+fn systemtime_hex(t: f64) -> String {
+    use chrono::{Datelike, Timelike};
+    let dt = chrono::DateTime::from_timestamp_millis((t * 1000.0) as i64).unwrap();
+    [
+        dt.year() as u16,
+        dt.month() as u16,
+        dt.weekday().num_days_from_sunday() as u16,
+        dt.day() as u16,
+        dt.hour() as u16,
+        dt.minute() as u16,
+        dt.second() as u16,
+        (dt.timestamp_subsec_millis()) as u16,
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .map(|b| format!("{:02X}", b))
+    .collect()
+}
+
+fn kernel_power_41_xml(
+    boot: f64,
+    record: u64,
+    code: u32,
+    params: [&str; 4],
+    power_button: u64,
+) -> String {
+    format!(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Kernel-Power' Guid='{{331c3b3a-2005-44c2-ac5e-77220c37d6b4}}'/><EventID>41</EventID><Version>10</Version><Level>1</Level><TimeCreated SystemTime='{}'/><EventRecordID>{}</EventRecordID><Channel>System</Channel></System><EventData><Data Name='BugcheckCode'>{}</Data><Data Name='BugcheckParameter1'>{}</Data><Data Name='BugcheckParameter2'>{}</Data><Data Name='BugcheckParameter3'>{}</Data><Data Name='BugcheckParameter4'>{}</Data><Data Name='SleepInProgress'>0</Data><Data Name='PowerButtonTimestamp'>{}</Data><Data Name='LongPowerButtonPressDetected'>false</Data></EventData></Event>",
+        evt_time(boot), record, code, params[0], params[1], params[2], params[3], power_button
+    )
+}
+
+#[test]
+fn test_system_crash_detection_from_event_log_records() {
+    use resmon::crashlog::{parse_event_xml, LogEvent, META_CRASH_LAST_BOOT};
+    use resmon::diagnostics::match_question_events;
+
+    let dir = temp_test_dir("system_crash");
+    let cfg = MonitorConfig {
+        data_dir: dir.clone(),
+        ai_provider: "offline".to_string(),
+        toast_notifications: false,
+        ui_probe_enabled: false,
+        ..MonitorConfig::default()
+    };
+    let now = unix_now();
+    let boot = now - 120.0;
+    let crash = boot - 47.0;
+
+    let mut mon = Monitor::new(cfg.clone()).unwrap();
+    // The crashed session: an old busy sample outside the last minute, a quiet last minute
+    // ending 12 s before the crash, then a sample from the new session after the reboot.
+    let mut old = make_sample(crash - 200.0, 90.0, 61.0);
+    old.insert("dpc_pct".to_string(), 30.0);
+    mon.core.storage.add_sample(&old);
+    for i in 0..49 {
+        let mut s = make_sample(crash - 60.0 + i as f64, 3.0 + (i % 5) as f64, 61.0);
+        s.insert("battery_pct".to_string(), 80.0);
+        mon.core.storage.add_sample(&s);
+    }
+    mon.core
+        .storage
+        .add_sample(&make_sample(boot + 60.0, 50.0, 38.0));
+    mon.core.storage.flush();
+    mon.core.storage.insert_event(
+        crash - 190.0,
+        crash - 189.0,
+        "ui_freeze",
+        "critical",
+        "UI freeze (1s): Windows shell (explorer.exe taskbar) stalled",
+        &json!({ "source": "taskbar" }),
+    );
+    // Many newer events (the new session) must not crowd out the one before the crash.
+    for i in 0..120 {
+        let t = boot + 1.0 + i as f64 * 0.1;
+        mon.core
+            .storage
+            .insert_event(t, t, "upload_burst", "info", "noise", &json!({}));
+    }
+    // What the crashed session's last state.json said was running.
+    std::fs::write(
+        cfg.state_path(),
+        serde_json::to_vec(&json!({
+            "stopped": false,
+            "updated_at": crash - 8.0,
+            "activity": {
+                "foreground": "explorer.exe",
+                "top_cpu": [{ "name": "python.exe [train.py]", "cores": 0.3, "pid": 1 }],
+                "top_memory": [{ "name": "claude.exe", "private_mb": 1625, "pid": 2 }],
+                "gpu_clients": [],
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    mon.load_pre_crash_state();
+
+    let kp41 = kernel_power_41_xml(
+        boot,
+        227_447,
+        257,
+        ["0x6", "0x0", "0xffffbc814c7e9180", "0x4"],
+        0,
+    );
+    let el6008 = format!(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='EventLog'/><EventID Qualifiers='32768'>6008</EventID><TimeCreated SystemTime='{}'/><EventRecordID>227409</EventRecordID></System><EventData><Data>2:52:49 PM</Data><Data>12/17/2026</Data><Data></Data><Data></Data><Data>54921</Data><Data></Data><Data></Data><Binary>{}{}3C0000003C000000</Binary></EventData></Event>",
+        evt_time(boot + 9.0),
+        systemtime_hex(crash),
+        systemtime_hex(crash)
+    );
+    let wer1001 = format!(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-WER-SystemErrorReporting' Guid='{{abce23e7-de45-4366-8631-84fa6c525952}}'/><EventID>1001</EventID><TimeCreated SystemTime='{}'/><EventRecordID>227541</EventRecordID></System><EventData><Data Name='param1'>0x00000101 (0x0000000000000006, 0x0000000000000000, 0xffffbc814c7e9180, 0x0000000000000004)</Data><Data Name='param2'>C:\\WINDOWS\\Minidump\\121726-11250-01.dmp</Data><Data Name='param3'>58b2d16e-332a-4567-9da0-36707cda9482</Data></EventData></Event>",
+        evt_time(boot + 8.0)
+    );
+    let parse = |xs: &[&String]| -> Vec<LogEvent> {
+        xs.iter().map(|x| parse_event_xml(x).unwrap()).collect()
+    };
+
+    // Two minutes after boot WER has not written the dump record yet: wait for it.
+    assert_eq!(mon.ingest_crash_events(&parse(&[&kp41, &el6008]), now), 0);
+    let crashes = |st: &Storage| st.query_events(0.0, Some("system_crash"), 10);
+    assert!(crashes(&mon.core.storage).is_empty());
+
+    // Once it is there the crash is reported once, with everything joined.
+    let all = parse(&[&wer1001, &el6008, &kp41]);
+    assert_eq!(mon.ingest_crash_events(&all, now + 60.0), 1);
+    let evs = crashes(&mon.core.storage);
+    assert_eq!(evs.len(), 1);
+    let ev = &evs[0];
+    let d = &ev.details;
+    assert_eq!(ev.severity, "critical");
+    assert!(!ev.is_open);
+    assert!((ev.ts - crash).abs() < 0.01, "crash time from 6008");
+    assert!(
+        ev.title
+            .starts_with("Blue screen 0x101 CLOCK_WATCHDOG_TIMEOUT at "),
+        "{}",
+        ev.title
+    );
+    assert!(
+        ev.title
+            .contains("logical CPU 4 stopped answering clock interrupts"),
+        "{}",
+        ev.title
+    );
+    assert!(ev.title.contains("last seen: CPU 5% (peak 7%), RAM 61%, on AC, dGPU asleep, DPC/ISR 0.7% (peak 0.7%), foreground explorer.exe, top CPU python.exe [train.py] (0.3 cores)"), "{}", ev.title);
+    assert_eq!(d["bugcheck_code"], json!(257));
+    assert_eq!(d["bugcheck_hex"], json!("0x101"));
+    assert_eq!(d["bugcheck_name"], json!("CLOCK_WATCHDOG_TIMEOUT"));
+    assert_eq!(
+        d["bugcheck_params"],
+        json!(["0x6", "0x0", "0xFFFFBC814C7E9180", "0x4"])
+    );
+    assert_eq!(d["hung_processor"], json!(4));
+    assert_eq!(
+        d["dump_path"],
+        json!(r"C:\WINDOWS\Minidump\121726-11250-01.dmp")
+    );
+    assert_eq!(d["crash_time_source"], json!("eventlog_6008"));
+    assert_eq!(d["cause"], json!("cpu_watchdog"));
+    let ls = &d["last_seen"];
+    assert_eq!(ls["source"], json!("samples"));
+    assert_eq!(
+        ls["samples"],
+        json!(49),
+        "last minute only, nothing after the reboot"
+    );
+    assert_eq!(ls["gap_sec"], json!(12.0));
+    assert_eq!(ls["cpu_pct"]["max"], json!(7.0));
+    assert_eq!(ls["ram_pct"], json!(61.0));
+    assert_eq!(ls["on_ac"], json!(true));
+    assert_eq!(ls["gpu_awake"], json!(false));
+    assert_eq!(ls["dpc_isr_pct"]["max"], json!(0.7));
+    assert_eq!(ls["foreground"], json!("explorer.exe"));
+    assert_eq!(ls["top_memory"], json!(["claude.exe (1625 MB)"]));
+    assert_eq!(d["events_before"][0]["kind"], json!("ui_freeze"));
+    let factors = d["factors"].as_array().unwrap();
+    assert!(
+        factors.contains(&json!("ui_freezes_before")),
+        "{:?}",
+        factors
+    );
+    assert_eq!(d["event_log"]["record_ids"].as_array().unwrap().len(), 3);
+
+    // Reported once: not again from this monitor, nor after a restart (`meta`).
+    assert_eq!(mon.ingest_crash_events(&all, now + 120.0), 0);
+    assert!(mon.core.storage.get_meta(META_CRASH_LAST_BOOT).is_some());
+    drop(mon);
+    let mut mon = Monitor::new(cfg.clone()).unwrap();
+    assert_eq!(mon.ingest_crash_events(&all, now + 180.0), 0);
+    assert_eq!(crashes(&mon.core.storage).len(), 1);
+
+    // A later hard power-off (Kernel-Power 41 with no bugcheck, power button pressed) needs no
+    // dump and is reported at once.
+    let off = kernel_power_41_xml(now + 100.0, 230_000, 0, ["0x0"; 4], 131_234_567);
+    let mut with_off = all.clone();
+    with_off.push(parse_event_xml(&off).unwrap());
+    assert_eq!(mon.ingest_crash_events(&with_off, now + 130.0), 1);
+    let evs = crashes(&mon.core.storage);
+    assert_eq!(evs.len(), 2);
+    let off_ev = &evs[0];
+    assert!(
+        off_ev
+            .title
+            .starts_with("Unexpected shutdown (no bugcheck) at "),
+        "{}",
+        off_ev.title
+    );
+    assert_eq!(off_ev.details["cause"], json!("unexpected_shutdown"));
+    assert_eq!(off_ev.details["bugcheck"], json!(false));
+    assert!(off_ev.details["bugcheck_code"].is_null());
+    assert!(off_ev.details["factors"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("power_button")));
+
+    // Diagnostics: explain, ask and the health audit all surface the crash.
+    let ctx = build_event_context(&mon.core.storage, &cfg, Some(ev.id), None).unwrap();
+    let rca = offline_explain_event(&ctx, None);
+    assert!(
+        rca.contains("bugcheck 0x101 CLOCK_WATCHDOG_TIMEOUT"),
+        "{}",
+        rca
+    );
+    assert!(
+        rca.contains("Hung processor (parameter 4): logical CPU 4"),
+        "{}",
+        rca
+    );
+    assert!(rca.contains("121726-11250-01.dmp"), "{}", rca);
+    assert!(rca.contains("`~4s`"), "{}", rca);
+    let off_rca = offline_explain_event(
+        &build_event_context(&mon.core.storage, &cfg, Some(off_ev.id), None).unwrap(),
+        None,
+    );
+    assert!(off_rca.contains("held the power button"), "{}", off_rca);
+    let recent = mon.core.storage.query_events(0.0, None, 50);
+    let asked = match_question_events(&recent, "why did my laptop blue screen?");
+    assert!(asked.iter().all(|e| e.kind == "system_crash") && !asked.is_empty());
+    let audit = audit_system_health(&mon.core.storage, &cfg, 24.0);
+    assert_eq!(audit["status"], json!("CRITICAL"));
+    assert_eq!(audit["findings"][0]["category"], json!("system_crash"));
+    assert!(audit["findings"][0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("2 system crash(es): unexpected shutdown at"));
+
+    drop(mon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_crashlog_reads_live_system_log() {
+    use resmon::crashlog::{cpu_identity, group_crashes, query_system_log};
+    // Readable without elevation; whatever it finds must be one of the three crash records.
+    let events = query_system_log(unix_now() - 30.0 * 86400.0).expect("System log query");
+    assert!(events.iter().all(|e| e.is_kernel_power_41()
+        || e.is_unexpected_shutdown_6008()
+        || e.is_wer_bugcheck_1001()));
+    let crashes = group_crashes(&events);
+    assert!(crashes.len() <= events.len());
+    for c in &crashes {
+        println!(
+            "crash: boot {:.0} crash_ts {:?} {} dump {:?}",
+            c.boot_ts,
+            c.crash_ts,
+            c.label(),
+            c.dump_path
+        );
+    }
+    let cpu = cpu_identity().expect("CPU identity from the registry");
+    assert!(!cpu["name"].as_str().unwrap_or("").is_empty());
+}

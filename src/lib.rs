@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod crashlog;
 pub mod detector;
 pub mod diagnostics;
 pub mod engine;
