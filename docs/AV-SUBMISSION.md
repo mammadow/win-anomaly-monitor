@@ -59,8 +59,9 @@ Source code and release: https://github.com/mammadow/win-anomaly-monitor (MIT li
 
 What a scanner may notice:
 1. resmonw.exe runs without a window, shows a tray icon and is usually started at logon.
-2. It reads CPU, memory, disk, network, battery and GPU counters (NtQuerySystemInformation, PDH,
-   GetIfTable2, CallNtPowerInformation, nvml.dll from System32).
+2. It reads CPU, memory, disk, network, battery and GPU counters (NtQuerySystemInformation,
+   IOCTL_DISK_PERFORMANCE, GetIfTable2, CallNtPowerInformation, nvml.dll from System32), and the
+   list of open sockets to notice when Windows runs out of ports (GetExtendedTcpTable).
 3. It opens processes with PROCESS_QUERY_LIMITED_INFORMATION and reads the command line of script
    hosts to show which script is running.
 4. It sends WM_NULL with SendMessageTimeoutW to detect windows that do not respond, and reads the

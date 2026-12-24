@@ -1,5 +1,33 @@
 # Changelog
 
+## 4.2.0 (unreleased)
+
+### Added
+
+- `port_exhaustion` events: Windows ran out of network ports or is about to, and which programs
+  or connections hold them. `ports_high_pct` sets the limit.
+- Disk response time (`disk_latency_ms`) in the samples and in the explanations.
+- Causes of freezes that come from the captured call stack: waiting for the graphics driver, for
+  a file, for memory being read back from disk, for a device, for another process, or for another
+  thread of the same program.
+- `resmon diagnose` lists the most common causes of freezes.
+
+### Changed
+
+- Everything that freezes at the same time is one `ui_freeze` event. The other windows are listed
+  under `affected`, with their own cause and call stack. One stall used to create up to three
+  events.
+- What the frozen thread was waiting for now counts more than how busy the system was. A disk is
+  only named as the cause if it answered slowly, not because a lot was read or written.
+- A short stall of the taskbar is a warning like any other. Only long freezes are critical.
+- Newer versions of SQLite and other libraries, without the known vulnerabilities of the old
+  ones.
+
+### Fixed
+
+- Disk rates were wrong on PCs where the Windows performance counters do not work: they included
+  network and device traffic. They are now read from the drives directly.
+
 ## 4.1.0 (2026-12-24)
 
 ### Added

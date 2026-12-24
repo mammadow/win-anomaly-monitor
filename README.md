@@ -62,7 +62,7 @@ resmon ask "why did it freeze?"
 | Event | Meaning |
 |:---|:---|
 | `anomaly` | A combination of readings that is rare for this PC, compared with its last 14 days |
-| `ui_freeze` | The foreground window, the taskbar or the compositor stopped responding. The frozen thread's wait chain and call stack are recorded while it hangs |
+| `ui_freeze` | The foreground window, the taskbar or the compositor stopped responding. The frozen thread's wait chain and call stack are recorded while it hangs, and the cause is taken from them if they show it |
 | `dpc_storm` | Drivers kept a CPU core, or the whole CPU, busy with interrupts |
 | `memory_pressure` | RAM or commit charge near the limit, with the largest processes |
 | `memory_leak`, `handle_leak` | A process whose memory or handle count grows steadily for an hour or more |
@@ -99,8 +99,8 @@ Everything is stored on your PC, in the `data` folder:
 | `model.bin` | The learned model |
 | `monitor.log` | Start, stop and errors of the monitor itself |
 
-Events contain process names, script names and the titles of windows that froze. The monitor
-itself never uses the network. Only `explain` and `ask` can, and only to reach a language model
+Events contain process names, script names, the titles of windows that froze and, if Windows runs
+out of ports, the addresses most connections went to. The monitor itself never uses the network. Only `explain` and `ask` can, and only to reach a language model
 of your choice: with the default `ai_provider = "auto"` they use an [Ollama](https://ollama.com)
 server on the same PC if there is one, and the built-in analysis otherwise. A cloud API is only
 used if you set `ai_provider = "openai"` or point `ai_endpoint` to it. With `--offline` they
@@ -108,9 +108,9 @@ never contact anything.
 
 ## How it works
 
-- **Sampling** (`sampler.rs`, `processes.rs`): CPU per core, DPC/ISR time, memory, hard faults,
-  disk and network once per second; processes every five seconds with a single
-  `NtQuerySystemInformation` call. The GPU is only queried through NVML while Windows reports it
+- **Sampling** (`sampler.rs`, `disk.rs`, `processes.rs`, `ports.rs`): CPU per core, DPC/ISR time,
+  memory, hard faults, disk traffic and response time, and network once per second; processes
+  and open ports every five seconds. The GPU is only queried through NVML while Windows reports it
   as powered on, because querying a sleeping Optimus GPU would wake it.
 - **Responsiveness** (`responsiveness.rs`, `hangcapture.rs`): three threads send an empty message
   to the foreground window and the taskbar and wait for the compositor. If an answer is late,
@@ -119,7 +119,8 @@ never contact anything.
   unit is a difference a person would notice. Its distance to the 10 nearest past windows is
   compared with how close those windows are to each other. The threshold is calibrated on your
   own history, and the model is retrained every 30 minutes on a background thread.
-- **Rules** (`rules.rs`): fixed limits and trends for the events above.
+- **Rules** (`rules.rs`, `freezes.rs`): fixed limits and trends for the events above, and the
+  likely cause of a freeze.
 - **Explanations** (`diagnostics.rs`): rules that combine an event with the samples and events
   around it.
 
