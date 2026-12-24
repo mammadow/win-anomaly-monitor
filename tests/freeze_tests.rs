@@ -264,7 +264,7 @@ fn windows_frozen_together_are_one_event() {
     let window = app(100.5, 2.0);
     let taskbar = with_capture(freeze("taskbar", "explorer.exe", 0x20, 100.0, 3.0), lock);
     let dwm = freeze("compositor", "dwm.exe", 0, 101.0, 1.5);
-    rule.on_freezes(&mut mon, &[], &[window.clone()], 101.5);
+    rule.on_freezes(&mut mon, &[], std::slice::from_ref(&window), 101.5);
     rule.on_freezes(&mut mon, &[window], &[taskbar.clone(), dwm.clone()], 102.5);
     rule.on_freezes(&mut mon, &[taskbar, dwm], &[], 106.0);
     rule.on_freezes(&mut mon, &[], &[], 109.0);

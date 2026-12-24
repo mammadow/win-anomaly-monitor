@@ -1,5 +1,6 @@
 //! SQLite (WAL) persistence of samples, windows and events in `data/metrics.db` (schema v3).
 
+use crate::events::Event;
 use crate::features::{get_metric, MetricMap, FEATURE_NAMES, NUM_FEATURES};
 use crate::sampler::unix_now;
 use rand::seq::SliceRandom;
@@ -336,30 +337,22 @@ impl Storage {
         self.conn.last_insert_rowid()
     }
 
-    pub fn update_event(
-        &mut self,
-        event_id: i64,
-        ts_start: f64,
-        ts_end: f64,
-        is_open: bool,
-        severity: &str,
-        title: &str,
-        details: &Value,
-    ) {
-        let det_str = serde_json::to_string(details).unwrap_or_else(|_| "{}".to_string());
+    /// Write the current state of an event that was inserted before.
+    pub fn update_event(&mut self, ev: &Event) {
+        let details = serde_json::to_string(&ev.details).unwrap_or_else(|_| "{}".to_string());
         if let Err(e) = self.conn.execute(
             "UPDATE events SET ts_start=?1, ts_end=?2, is_open=?3, severity=?4, title=?5, details=?6 WHERE id=?7",
             rusqlite::params![
-                ts_start,
-                ts_end,
-                i32::from(is_open),
-                severity,
-                title,
-                det_str,
-                event_id
+                ev.ts_start,
+                ev.ts_end,
+                i32::from(ev.is_open),
+                ev.severity,
+                ev.title,
+                details,
+                ev.id
             ],
         ) {
-            self.log_error(&format!("update_event({}) failed: {}", event_id, e));
+            self.log_error(&format!("update_event({}) failed: {}", ev.id, e));
         }
     }
 

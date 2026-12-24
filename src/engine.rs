@@ -476,7 +476,9 @@ impl Monitor {
             Err(_) => Vec::new(),
         };
         if sweep_due || !refusals.is_empty() {
-            if let Some(usage) = ports::current_usage() {
+            let usage = ports::current_usage();
+            if usage.is_some() || !refusals.is_empty() {
+                let usage = usage.unwrap_or_default();
                 self.rules.on_ports(&mut self.core, &usage, &refusals, now);
             }
         }

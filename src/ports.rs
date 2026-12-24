@@ -139,8 +139,8 @@ fn parse_row(row: &[u32], l: &Layout, tcp: bool, state: Option<u32>) -> Endpoint
     let remote = l.remote.map(|(addr, p)| {
         let ip = if l.v6 {
             let mut bytes = [0u8; 16];
-            for (chunk, word) in bytes.chunks_exact_mut(4).zip(&row[addr..addr + 4]) {
-                chunk.copy_from_slice(&word.to_ne_bytes());
+            for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&row[addr..]) {
+                *chunk = word.to_ne_bytes();
             }
             IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
         } else {

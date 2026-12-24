@@ -219,15 +219,7 @@ impl EventManager {
             }
         }
         if ev.id > 0 {
-            storage.update_event(
-                ev.id,
-                ev.ts_start,
-                ev.ts_end,
-                ev.is_open,
-                &ev.severity,
-                &ev.title,
-                &ev.details,
-            );
+            storage.update_event(ev);
         }
         if ev.is_open {
             self.last_saved.insert(ev.id, mono_now());
