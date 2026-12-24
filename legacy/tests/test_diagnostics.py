@@ -200,7 +200,7 @@ def test_build_prompt(test_db):
     event = {"id": eid, "kind": "ui_freeze", "ts_start": now, "ts_end": now + 1.0, "details": {}}
     forensics = collect_event_forensics(db_path, event)
     prompt = build_diagnostic_prompt(forensics, user_query="Why did this stall?")
-    assert "Principal Windows Systems Performance Engineer" in prompt
+    assert "Windows performance engineer" in prompt
     assert "NVIDIA Advanced Optimus" in prompt
     assert "Why did this stall?" in prompt
 
@@ -242,7 +242,7 @@ def test_audit_system_health(tmp_path):
     assert "SYSTEM HEALTH AUDIT" in audit
     assert "Optimus D3cold" in audit
     assert "Taskmgr.exe" in audit
-    assert "Low Free Space Hazard" in audit
+    assert "low free space" in audit
 
 
 def test_explain_event_offline(test_db, tmp_path):
@@ -258,5 +258,5 @@ def test_explain_event_offline(test_db, tmp_path):
         "details": {"process": "TestApp.exe"},
     }
     result = explain_event(cfg, event, force_offline=True)
-    assert "FORENSIC DIAGNOSTIC REPORT" in result
+    assert "DIAGNOSTIC REPORT" in result
     assert "Event #" in result

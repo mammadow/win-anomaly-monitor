@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "resmon"
 version = "3.1.0"
-description = "Background ML System Resource Monitor, Forensic Anomaly Detector, and AI Diagnostics for Windows 11"
+description = "Background resource and anomaly monitor for Windows 11 (Python v3, superseded by the Rust version)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -21,7 +21,6 @@ keywords = [
     "performance",
     "nvml",
     "ollama",
-    "forensics",
 ]
 classifiers = [
     "Operating System :: Microsoft :: Windows :: Windows 11",

@@ -4,7 +4,7 @@ Command line:
   python monitor.py                run the monitor (what the startup shortcut does)
   python monitor.py status         is it running? model state, current readings
   python monitor.py report [-H N]  events from the last N hours (default 24)
-  python monitor.py explain [ID]   AI & forensic root-cause analysis of an event (default: latest)
+  python monitor.py explain [ID]   root-cause analysis of an event (default: latest)
   python monitor.py ask "question" natural language query about recent freezes or high usage
   python monitor.py diagnose [-H]  system health audit of recurring hardware/software friction
   python monitor.py tune           how many alerts each sensitivity would give on your history
@@ -337,7 +337,7 @@ def cmd_ask(cfg, args) -> int:
         print("Could not match your question to any recorded incident. Try `python monitor.py report`.")
         return 0
 
-    print(f"🔍 Analyzing {match_reason}...")
+    print(f"Analyzing {match_reason}...")
     result = explain_event(cfg, event, user_query=question,
                            force_offline=getattr(args, "offline", False))
     print(result)
@@ -377,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     zp = sub.add_parser("reset", help="delete all collected data")
     zp.add_argument("--yes", action="store_true", help="don't ask for confirmation")
 
-    ep = sub.add_parser("explain", help="AI & forensic explanation of a specific event")
+    ep = sub.add_parser("explain", help="Explain a specific event")
     ep.add_argument("event_id", nargs="?", default="latest", help="event ID (or 'latest', default: latest)")
     ep.add_argument("-q", "--question", help="optional specific question about this event")
     ep.add_argument("--offline", action="store_true", help="force built-in deterministic expert engine (no LLM)")

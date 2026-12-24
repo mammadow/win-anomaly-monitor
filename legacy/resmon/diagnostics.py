@@ -1,20 +1,8 @@
 """
-AI-Assisted Event Explanation & Conversational Diagnostics for resmon.
+Event explanations (`explain`), questions (`ask`) and the health audit (`diagnose`).
 
-Provides deep root-cause analysis (RCA) and actionable recommendations for
-system anomalies, UI freezes, memory leaks, and performance stalls.
-
-Features:
-  1. Offline Expert Diagnostic Engine: Zero-dependency, deterministic systems
-     analysis built for Windows 11 / hybrid laptops (Optimus D3cold wakeups,
-     DPC/ISR storms, commit charge limits, thread saturation). Always works,
-     even without an LLM running.
-  2. LLM Integration: Seamlessly pipes rich forensic telemetry (+-10s raw 1 Hz
-     samples, process sweeps, hardware states) to local Ollama (llama3.2, etc.)
-     or OpenAI-compatible APIs.
-  3. Natural Language Question Answering: Resolves queries like "Why did WhatsApp freeze?"
-     or "Why did my laptop stutter around 2 PM?".
-  4. System-Wide Health Auditing: Summarizes recurring issues and hardware friction.
+The built-in rules always work offline. If configured, the same data can be sent to
+a local Ollama server or an OpenAI-compatible API instead.
 """
 
 from __future__ import annotations
@@ -131,7 +119,7 @@ def diagnose_offline(forensics: dict[str, Any]) -> str:
 
     lines: list[str] = []
     lines.append("=" * 72)
-    lines.append(f"🔍 FORENSIC DIAGNOSTIC REPORT: Event #{event.get('id', '?')} [{kind.upper()}]")
+    lines.append(f"DIAGNOSTIC REPORT: Event #{event.get('id', '?')} [{kind.upper()}]")
     lines.append(f"   Time     : {_dt(ts_start)} ({fmt_duration(duration_sec)} duration)")
     lines.append(f"   Severity : {severity}")
     lines.append(f"   Title    : {title}")
@@ -304,16 +292,16 @@ def diagnose_offline(forensics: dict[str, Any]) -> str:
         root_causes.append(f"Identified anomalous activity: {title}")
 
     # Build formatted section blocks
-    lines.append("\n📌 ROOT CAUSE ANALYSIS (RCA):")
+    lines.append("\nROOT CAUSE ANALYSIS (RCA):")
     for rc in root_causes:
         lines.append(f"  • {rc}")
 
     if contributing:
-        lines.append("\n⚙️ CONTRIBUTING FACTORS & FORENSICS:")
+        lines.append("\nCONTRIBUTING FACTORS:")
         for cb in contributing:
             lines.append(f"  • {cb}")
 
-    lines.append("\n📊 TELEMETRY AT INCIDENT:")
+    lines.append("\nTELEMETRY AT INCIDENT:")
     t_lines = []
     if telemetry.get("peak_cpu_pct") is not None:
         t_lines.append(f"Peak CPU: {telemetry['peak_cpu_pct']:.1f}%")
@@ -337,9 +325,9 @@ def diagnose_offline(forensics: dict[str, Any]) -> str:
             lines.append(f"  {label:<10}: {proc_str}")
 
     if recommendations:
-        lines.append("\n💡 RECOMMENDED ACTIONS:")
+        lines.append("\nRECOMMENDED ACTIONS:")
         for rec in recommendations:
-            lines.append(f"  ➜ {rec}")
+            lines.append(f"  -> {rec}")
 
     lines.append("=" * 72)
     return "\n".join(lines)
@@ -366,7 +354,7 @@ def build_diagnostic_prompt(forensics: dict[str, Any], user_query: str | None = 
         "details": details,
     }
 
-    prompt = f"""You are a Principal Windows Systems Performance Engineer analyzing real forensic data from a high-performance Windows 11 laptop (Intel Core i9-13900HX, NVIDIA RTX 4070 Laptop GPU, 32+ logical cores).
+    prompt = f"""You are a Windows performance engineer analyzing monitoring data from a Windows 11 laptop with an Intel hybrid CPU and an NVIDIA Optimus GPU.
 
 Here is the exact telemetry and event context recorded by the background resource monitor:
 ```json
@@ -482,7 +470,7 @@ def explain_event(cfg: MonitorConfig, event: dict, user_query: str | None = None
         if provider == "ollama":
             response = query_ollama(prompt, url=ollama_url, model=ollama_model)
             return (
-                f"🤖 AI DIAGNOSTIC REPORT (via Ollama: {ollama_model})\n"
+                f"DIAGNOSTIC REPORT (via Ollama: {ollama_model})\n"
                 f"   Event #{event.get('id', '?')} [{event.get('kind', '?')}] at {_dt(event.get('ts_start', 0))}\n"
                 f"{'=' * 72}\n"
                 f"{response}\n"
@@ -491,18 +479,18 @@ def explain_event(cfg: MonitorConfig, event: dict, user_query: str | None = None
         elif provider == "openai":
             response = query_openai(prompt, base_url=openai_base, model=cfg.openai_model, api_key=openai_key)
             return (
-                f"🤖 AI DIAGNOSTIC REPORT (via OpenAI: {cfg.openai_model})\n"
+                f"DIAGNOSTIC REPORT (via OpenAI: {cfg.openai_model})\n"
                 f"   Event #{event.get('id', '?')} [{event.get('kind', '?')}] at {_dt(event.get('ts_start', 0))}\n"
                 f"{'=' * 72}\n"
                 f"{response}\n"
                 f"{'=' * 72}"
             )
     except Exception as e:
-        logging.warning("AI provider failed (%s), falling back to offline diagnostic engine", e)
+        logging.warning("Language model failed (%s), falling back to offline diagnostic engine", e)
         offline_report = diagnose_offline(forensics)
         return (
             offline_report + "\n\n"
-            f"⚠️ [Note: {provider.capitalize()} query failed ({e}). Fell back to Built-in Offline Expert Engine.]"
+            f"[Note: {provider.capitalize()} query failed ({e}). Fell back to the built-in analysis.]"
         )
 
     return diagnose_offline(forensics)
@@ -572,12 +560,12 @@ def audit_system_health(cfg: MonitorConfig, hours: float = 24.0) -> str:
 
     lines: list[str] = []
     lines.append("=" * 72)
-    lines.append(f"🏥 SYSTEM HEALTH AUDIT (Past {hours:g} Hours)")
+    lines.append(f"SYSTEM HEALTH AUDIT (Past {hours:g} Hours)")
     lines.append(f"   Evaluated at: {_dt(now)}  ·  Events Found: {len(events)}")
     lines.append("=" * 72)
 
     if not events:
-        lines.append("✅ All Clear: No performance anomalies, UI freezes, or resource leaks detected.")
+        lines.append("All Clear: No performance anomalies, UI freezes, or resource leaks detected.")
         lines.append("=" * 72)
         return "\n".join(lines)
 
@@ -604,7 +592,7 @@ def audit_system_health(cfg: MonitorConfig, hours: float = 24.0) -> str:
     if dgpu_freeze_count > 0:
         apps_str = ", ".join(f"'{a}'" for a in sorted(dgpu_trigger_apps))
         warnings.append(
-            f"⚡ NVIDIA Optimus D3cold Wake-up Latency ({dgpu_freeze_count} freeze events): "
+            f"NVIDIA Optimus D3cold Wake-up Latency ({dgpu_freeze_count} freeze events): "
             f"The discrete RTX 4070 GPU was awakened by hardware-probing software ({apps_str}). "
             f"Each wake causes a 0.5s–2.0s PCIe link latency that freezes desktop windows."
         )
@@ -613,7 +601,7 @@ def audit_system_health(cfg: MonitorConfig, hours: float = 24.0) -> str:
     if "low_disk_space" in by_kind:
         latest_disk = by_kind["low_disk_space"][-1]
         warnings.append(
-            f"💾 System Drive C: Low Free Space Hazard: {latest_disk.get('title')}. "
+            f"System Drive C: low free space: {latest_disk.get('title')}. "
             f"This restricts the dynamic page file, capping the Windows commit limit."
         )
 
@@ -621,25 +609,25 @@ def audit_system_health(cfg: MonitorConfig, hours: float = 24.0) -> str:
     if "memory_leak" in by_kind or "handle_leak" in by_kind:
         leaks = by_kind.get("memory_leak", []) + by_kind.get("handle_leak", [])
         for lk in leaks:
-            warnings.append(f"💧 Resource Leak: {lk.get('title')}")
+            warnings.append(f"Resource Leak: {lk.get('title')}")
 
     # Check 4: Upload bursts
     if "upload_burst" in by_kind:
         count = len(by_kind["upload_burst"])
-        warnings.append(f"🌐 Outbound Upload Bursts ({count} recorded): Review if traffic was expected.")
+        warnings.append(f"Outbound Upload Bursts ({count} recorded): Review if traffic was expected.")
 
-    lines.append("\n📋 EXECUTIVE SUMMARY:")
+    lines.append("\nSUMMARY:")
     for kind, list_events in sorted(by_kind.items()):
         warn_count = sum(1 for e in list_events if e["severity"] == "warning")
         sev_tag = f" ({warn_count} warning)" if warn_count else ""
         lines.append(f"  • {kind:<20}: {len(list_events)} event(s){sev_tag}")
 
     if warnings:
-        lines.append("\n⚠️ IDENTIFIED SYSTEMIC PATTERNS & BOTTLENECKS:")
+        lines.append("\nRECURRING PROBLEMS:")
         for w in warnings:
-            lines.append(f"  ➜ {w}")
+            lines.append(f"  -> {w}")
 
-    lines.append("\n💡 STRATEGIC RECOMMENDATIONS:")
+    lines.append("\nRECOMMENDATIONS:")
     if dgpu_freeze_count > 0:
         lines.append(
             "  1. Assign utility apps (Taskmgr, PredatorSense, browsers) to 'Power Saving' (Integrated Graphics) "

@@ -87,7 +87,7 @@ class MonitorConfig:
     notify: bool = False                    # Windows toast notifications
     notify_min_severity: str = "warning"
 
-    # ── AI / Conversational Diagnostics ──────────────────────────────
+    # ── Optional language model for explain / ask ─────────────────────
     ai_provider: str = "auto"              # "auto", "ollama", "openai", "offline"
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "llama3.2"
