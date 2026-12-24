@@ -2,7 +2,7 @@
 data/
 *.log
 
-# Local settings (copy config.example.toml → config.toml)
+# Local settings (copy config.example.toml to config.toml)
 config.toml
 
 # Python (legacy)
@@ -10,9 +10,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.tmp
-
-# Local agent instructions (never commit/push)
-GEMINI.md
 
 # Rust build artifacts
 /target/

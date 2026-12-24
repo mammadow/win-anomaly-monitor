@@ -7,9 +7,16 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-test:
-    name: Rust v4 Engine (windows-latest)
+    name: Rust
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -36,7 +43,7 @@ jobs:
         run: cargo test --all-targets --locked -- --nocapture
 
   legacy-python-test:
-    name: Legacy Python v3 (${{ matrix.python-version }} on windows-latest)
+    name: Legacy Python (${{ matrix.python-version }})
     runs-on: windows-latest
     strategy:
       fail-fast: false

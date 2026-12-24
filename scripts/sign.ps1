@@ -65,7 +65,7 @@ foreach ($bin in $bins) {
 
     $signed = $false
     if ($TimestampUrl) {
-        & $signtool sign /fd SHA256 /tr $TimestampUrl /td SHA256 /sha1 $cert.Thumbprint /s My /d "resmon v4.0 Windows Anomaly Monitor" $bin
+        & $signtool sign /fd SHA256 /tr $TimestampUrl /td SHA256 /sha1 $cert.Thumbprint /s My /d "resmon resource and anomaly monitor" $bin
         if ($LASTEXITCODE -eq 0) {
             $signed = $true
         } else {
@@ -73,9 +73,9 @@ foreach ($bin in $bins) {
         }
     }
     if (-not $signed) {
-        & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My /d "resmon v4.0 Windows Anomaly Monitor" $bin
+        & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My /d "resmon resource and anomaly monitor" $bin
         if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed for $bin (exit $LASTEXITCODE) — stop any running instance first."
+            throw "signtool failed for $bin (exit $LASTEXITCODE). Stop any running instance first."
         }
     }
 }

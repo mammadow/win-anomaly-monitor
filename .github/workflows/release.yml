@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v4.0.0)'
+        description: 'Release tag to build and publish (e.g. v4.1.0)'
         required: true
         type: string
 
@@ -16,11 +16,11 @@ permissions:
 
 jobs:
   release:
-    name: Build & Publish Windows Release (windows-latest)
+    name: Build and publish
     runs-on: windows-latest
     steps:
       - name: Checkout tagged source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
@@ -28,8 +28,10 @@ jobs:
       - name: Resolve and validate release tag against Cargo.toml
         id: meta
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = $env:TAG
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             throw "Release tag '$tag' must follow semantic version format vX.Y.Z"
           }
@@ -72,7 +74,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
           Copy-Item `
-            -Path "target\release\resmon.exe", "target\release\resmonw.exe", "config.example.toml", "README.md", "LICENSE" `
+            -Path "target\release\resmon.exe", "target\release\resmonw.exe", "config.example.toml", "README.md", "CHANGELOG.md", "LICENSE" `
             -Destination $stageDir
 
           $zipPath = Join-Path "dist" "$bundleName.zip"
@@ -95,7 +97,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $title = "$tag — Pure Rust Windows Anomaly & Forensic Monitor"
+          $title = "resmon $tag"
           $assets = @(
             "dist\resmon-$tag-windows-x86_64.zip",
             "dist\resmon.exe",

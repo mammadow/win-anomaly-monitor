@@ -1,49 +1,54 @@
-# Contributing to Windows Resource & Anomaly Monitor (`resmon`)
+# Contributing
 
-Thank you for helping improve `resmon`! This project is written in pure Rust (`v4.0`, edition 2021) for Windows 11 (`resmon.exe` CLI/TUI and windowless `resmonw.exe` background tray agent), with the earlier Python v3 implementation preserved under `legacy/`.
+Bug reports and pull requests are welcome.
 
-## Prerequisites
+## Setup
 
-- **OS:** Windows 11 (x64)
-- **Rust toolchain:** stable `rustc` & `cargo` with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
-- **Windows SDK (optional but recommended):** `rc.exe` (used automatically by `build.rs` to embed PE version info, DPI-aware manifest, and app icon) and `signtool.exe` (used by `scripts/sign.ps1`)
-- **Python 3.11+ (only if touching `legacy/`):** see `legacy/requirements.txt`
+You need Windows 11 (x64) and a stable Rust toolchain with `rustfmt` and `clippy`. If the Windows
+SDK is installed, `build.rs` uses its `rc.exe` to embed the icon, manifest and version info;
+without it the build works but lacks those.
 
-## Development Workflow
+## Checks
 
-### 1. Run formatting, lints, and tests
-
-Every pull request must pass the same checks enforced by `.github/workflows/ci.yml`:
+CI runs these, so run them before you open a pull request:
 
 ```powershell
 cargo fmt --check
+```
+
+```powershell
 cargo clippy --all-targets --locked -- -D warnings
-cargo build --release --locked
-cargo test --all-targets --locked -- --nocapture
 ```
-
-If you modify anything in `legacy/`, also run the legacy Python test suite:
 
 ```powershell
-cd legacy
-$env:PYTHONPATH = "."
-python -m pytest tests -v -ra
+cargo test --all-targets --locked
 ```
 
-### 2. Optional local code signing
+A running monitor locks `target\release\resmonw.exe`. Stop it before `cargo build --release`, or
+build somewhere else with `--target-dir`.
 
-For local Windows builds stored in startup tasks/shortcuts or evaluated by endpoint security, `scripts/sign.ps1` creates (if needed) a `CN=resmon Local Publisher` code-signing certificate in `Cert:\CurrentUser\My`, exports the public `.cer` to `target\release\resmon-local-pub.cer`, and signs `target\release\resmon.exe` and `target\release\resmonw.exe` with SHA-256 Authenticode + RFC 3161 timestamping:
+For changes in `legacy/` (Python 3.11 or newer):
 
 ```powershell
-.\scripts\sign.ps1
-# Or also import the public cert into CurrentUser\Root & TrustedPublisher (authenticates locally as Valid):
-.\scripts\sign.ps1 -TrustLocal
+cd legacy; pip install -r requirements.txt pytest; python -m pytest tests
 ```
 
-## Architecture & Coding Guidelines
+## Guidelines
 
-- **Zero external CLI subprocesses on hot paths:** System telemetry (`src/sampler.rs`), process/service/socket attribution (`src/processes.rs`), HighQoS UI responsiveness probing (`src/responsiveness.rs`), and Win32 notifications/tray (`src/tray.rs`) call Win32/NT/NVML APIs directly through `src/winapi.rs` and `libloading`.
-- **Optimus / D3cold safety:** GPU queries in `src/winapi.rs` check device power state and skip NVML calls while the dGPU is sleeping. Keep that invariant intact so `resmon` never triggers spurious GPU wakes.
-- **Schema & config compatibility:** Keep live `data/metrics.db`, `data/events.jsonl`, `data/state.json`, and legacy v3 `config.toml` keys backward-compatible. Validate new tests cleanly against `tests/integration_tests.rs` using offline mocks and temporary directories.
-- **Keep private data local:** Never commit `config.toml`, `data/`, `*.log`, or local workspace instruction files listed in `.gitignore`.
-- **Tests:** Add focused coverage in `tests/integration_tests.rs` alongside bug fixes or new rules/diagnostic detectors.
+- **Tests.** A bug fix comes with a test that fails without it (`tests/regression_tests.rs`).
+  Tests use temporary directories and must not depend on the machine they run on.
+- **Stay cheap.** The monitor runs all day. No child processes, no polling faster than needed, and
+  nothing slow on the 1 Hz thread.
+- **Do not wake the GPU.** Check its power state before any NVML call. Querying an Optimus GPU
+  that is asleep wakes it, which costs battery and can stall the desktop.
+- **Keep old data readable.** `metrics.db`, `events.jsonl` and `config.toml` of earlier versions
+  must keep working. New settings go into `config.example.toml` with their default; a test
+  compares the two.
+- **Keep private data out of the repository.** `data/`, `config.toml` and logs contain process
+  names and window titles. They are in `.gitignore`; remove such details from bug reports too.
+
+## Signing local builds
+
+`scripts\sign.ps1` signs the release binaries with a self-signed certificate, which it creates in
+your user certificate store if needed. `-TrustLocal` also adds that certificate to your trusted
+roots, so only use it on your own machine.
