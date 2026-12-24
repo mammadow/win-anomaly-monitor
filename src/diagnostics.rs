@@ -933,14 +933,18 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 ));
                 root_cause.push("Unclosed kernel handles exhaust paged/non-paged kernel pool memory and degrade system-wide handle table lookups.".to_string());
             }
-            actions.push(format!(
-                "Restart `{}` (or its Windows service) to immediately reclaim leaked memory/handles.",
-                proc_name
-            ));
-            actions.push(format!(
-                "Check for updates to `{}` or disable unnecessary OEM background services if it is vendor bloatware.",
-                proc_name
-            ));
+            if is_core_windows_process(proc_name) {
+                actions.push(core_process_leak_advice(proc_name));
+            } else {
+                actions.push(format!(
+                    "Restart `{}` (or its Windows service) to immediately reclaim leaked memory/handles.",
+                    proc_name
+                ));
+                actions.push(format!(
+                    "Check for updates to `{}` or disable unnecessary OEM background services if it is vendor bloatware.",
+                    proc_name
+                ));
+            }
         }
         "gpu_thermal" | "gpu_battery_drain" | "gpu_awake_on_battery" => {
             let clients = extract_client_names(&d["gpu_clients"]);
@@ -1511,6 +1515,33 @@ pub fn ask_question(
     })
 }
 
+/// Processes Windows cannot run without: ending one of them stops the PC.
+fn is_core_windows_process(name: &str) -> bool {
+    matches!(
+        name.split(" [")
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase()
+            .as_str(),
+        "system"
+            | "registry"
+            | "memory compression"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+    )
+}
+
+fn core_process_leak_advice(name: &str) -> String {
+    format!(
+        "`{}` is part of Windows and must not be ended. Reboot to release what it holds. If it grows again, look for a driver or security product that was installed or updated recently.",
+        name
+    )
+}
+
 /// Health audit across the last `hours` of recorded telemetry & events.
 pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -> Value {
     let now = unix_now();
@@ -1591,10 +1622,14 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
                 "summary": format!("`{}` is leaking kernel handles: {} open handles{}", proc_name, h, rate_str),
                 "event_id": e.id,
             }));
-            actions.push(format!(
-                "Restart or disable `{}` (currently holding {} handles) to prevent kernel pool exhaustion.",
-                proc_name, h
-            ));
+            actions.push(if is_core_windows_process(&proc_name) {
+                core_process_leak_advice(&proc_name)
+            } else {
+                format!(
+                    "Restart or disable `{}` (currently holding {} handles) to prevent kernel pool exhaustion.",
+                    proc_name, h
+                )
+            });
         }
     }
 
@@ -1622,10 +1657,14 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
                 ),
                 "event_id": e.id,
             }));
-            actions.push(format!(
-                "Recycle `{}` periodically or inspect its memory growth.",
-                proc_name
-            ));
+            actions.push(if is_core_windows_process(&proc_name) {
+                core_process_leak_advice(&proc_name)
+            } else {
+                format!(
+                    "Restart `{}` when it has grown too large, and check for an update.",
+                    proc_name
+                )
+            });
         }
     }
 

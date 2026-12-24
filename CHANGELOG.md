@@ -36,6 +36,7 @@
 - `resmon explain` missed the events around an old event, and the end of a long one.
 - `resmon ask` matched parts of words, for example "ui" in "build".
 - With `ai_provider = "auto"` the configured server was never tried unless Ollama was running.
+- `explain` and `diagnose` suggested restarting `System` or other parts of Windows that leak.
 - `resmon top` left the terminal unusable after an error.
 - `resmon reset` could run while the monitor was starting.
 - Invalid values such as `nan`, or a retention of 0 days, are rejected instead of being used.

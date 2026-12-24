@@ -2,7 +2,9 @@
 
 use resmon::config::{known_fields, load_config, load_config_with_warnings, MonitorConfig};
 use resmon::detector::{fit_model, K_NEIGHBOURS};
-use resmon::diagnostics::{build_event_context, match_question_events};
+use resmon::diagnostics::{
+    audit_system_health, build_event_context, match_question_events, offline_explain_event,
+};
 use resmon::engine::InstanceLock;
 use resmon::events::{EventManager, EventSink, LiveEventSink};
 use resmon::features::{get_metric, MetricMap, ML_FEATURES, NUM_FEATURES};
@@ -379,4 +381,27 @@ fn questions_match_whole_words() {
         kinds(&events, "did my build program crash the PC"),
         ["system_crash"]
     );
+}
+
+/// Ending `System` or `csrss.exe` crashes Windows, so that must never be the advice.
+#[test]
+fn core_windows_processes_are_not_to_be_restarted() {
+    let dir = TempDir::new("core_process");
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        ..MonitorConfig::default()
+    };
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    let now = unix_now();
+    for (kind, process) in [("handle_leak", "System"), ("memory_leak", "csrss.exe")] {
+        let details = json!({"process": process, "pid": 4, "handles": 11_000});
+        let id = storage.insert_event(now - 60.0, now, kind, "warning", "leak", &details);
+        let ctx = build_event_context(&storage, &cfg, Some(id), None).unwrap();
+        let text = offline_explain_event(&ctx, None);
+        assert!(!text.contains("Restart `"), "{text}");
+        assert!(text.contains("must not be ended"), "{text}");
+    }
+    let audit = audit_system_health(&storage, &cfg, 24.0).to_string();
+    assert!(!audit.contains("Restart "), "{audit}");
+    assert!(audit.contains("must not be ended"), "{audit}");
 }
