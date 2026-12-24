@@ -1,6 +1,6 @@
 [package]
 name = "resmon"
-version = "4.1.0"
+version = "4.2.0"
 edition = "2021"
 authors = ["Elnur Mammadov"]
 description = "Background monitor for Windows 11 that records resource anomalies, UI freezes, leaks and crashes, and names the process behind them."
@@ -30,13 +30,13 @@ clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 rayon = "1.10"
 ureq = { version = "2.10", features = ["json"] }
 libloading = "0.8"
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+crossterm = "0.29"
 rand = "0.8"
 
 [profile.release]
