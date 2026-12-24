@@ -8,7 +8,7 @@ use crate::processes::ProcessTracker;
 use crate::sampler::{unix_now, SystemSampler};
 use crate::storage::{EventRecord, Storage};
 use chrono::{Local, TimeZone};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -65,19 +65,30 @@ impl DashboardState {
     }
 }
 
+/// Puts the terminal back to normal when dropped: on return, on error and on panic.
+struct RawTerminal;
+
+impl RawTerminal {
+    fn enter() -> Result<Self, String> {
+        enable_raw_mode().map_err(|e| format!("Terminal raw mode error: {}", e))?;
+        let guard = Self;
+        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+        Ok(guard)
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
 pub fn run_top(cfg: &MonitorConfig) -> Result<(), String> {
-    enable_raw_mode().map_err(|e| format!("Terminal raw mode error: {}", e))?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
-
-    let res = top_loop(&mut terminal, cfg);
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-    res
+    let _raw = RawTerminal::enter()?;
+    let mut terminal =
+        Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
+    top_loop(&mut terminal, cfg)
 }
 
 fn top_loop(
@@ -132,7 +143,12 @@ fn top_loop(
             .unwrap_or(Duration::from_millis(50));
 
         if event::poll(timeout).map_err(|e| e.to_string())? {
-            if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
+            let key = match event::read().map_err(|e| e.to_string())? {
+                // Windows also reports key releases; acting on both would double every key.
+                CEvent::Key(key) if key.kind != KeyEventKind::Release => Some(key),
+                _ => None,
+            };
+            if let Some(key) = key {
                 if ui_state.modal_text.is_some() {
                     match key.code {
                         KeyCode::Esc | KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('E') => {
@@ -178,7 +194,7 @@ fn top_loop(
                                 let text = build_event_context(st, cfg, Some(ev.id), None)
                                     .map(|ctx| offline_explain_event(&ctx, None))
                                     .unwrap_or_else(|| {
-                                        "No forensic context available.".to_string()
+                                        "No details recorded for this event.".to_string()
                                     });
                                 ui_state.modal_text = Some(text);
                                 ui_state.modal_scroll = 0;
@@ -286,7 +302,7 @@ fn draw_dashboard(
 
     let line1 = Line::from(vec![
         Span::styled(
-            " resmon v4.0 (Rust) ",
+            format!(" resmon {} ", crate::VERSION),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)

@@ -1,4 +1,4 @@
-//! Comprehensive integration test suite for `resmon` v4.0 (pure Rust).
+//! Integration tests: detectors, storage, diagnostics and CLI commands together.
 
 use resmon::cli::{
     cmd_ask, cmd_diagnose, cmd_explain, cmd_notify, cmd_report, cmd_reset, cmd_status,
@@ -481,7 +481,7 @@ fn test_storage_diagnostics_and_cli_commands() {
 
     // CLI commands
     assert_eq!(cmd_status(&cfg), 0);
-    assert_eq!(cmd_report(&cfg, 24.0, None, true, false), 0);
+    assert_eq!(cmd_report(&cfg, 24.0, None, 200, true, false), 0);
     assert_eq!(
         cmd_explain(&cfg, "latest", None, None, true, false, false),
         0
@@ -831,7 +831,7 @@ fn test_ui_freeze_power_switch_and_win32k_lock_causes() {
             "lock_waiter_threads": 4,
             "lock_waiters": [
                 {"process": "explorer.exe", "pid": 4321, "threads": 1},
-                {"process": "claude.exe", "pid": 99, "threads": 3}
+                {"process": "slack.exe", "pid": 99, "threads": 3}
             ],
             "kernel_busy": [
                 {"process": "csrss.exe", "pid": 700, "tid": 812, "kernel_ms": 140.0, "state": "Running"}
@@ -848,9 +848,8 @@ fn test_ui_freeze_power_switch_and_win32k_lock_causes() {
         .expect("freeze recorded");
     assert_eq!(ev2.details["cause"], json!("win32k_lock"), "{}", ev2.title);
     assert!(
-        ev2.title.contains(
-            "also stuck on it: claude.exe ×3; busy in kernel: csrss.exe tid 812 (140 ms)"
-        ),
+        ev2.title
+            .contains("also stuck on it: slack.exe ×3; busy in kernel: csrss.exe tid 812 (140 ms)"),
         "{}",
         ev2.title
     );
@@ -1290,7 +1289,7 @@ fn test_system_crash_detection_from_event_log_records() {
             "activity": {
                 "foreground": "explorer.exe",
                 "top_cpu": [{ "name": "python.exe [train.py]", "cores": 0.3, "pid": 1 }],
-                "top_memory": [{ "name": "claude.exe", "private_mb": 1625, "pid": 2 }],
+                "top_memory": [{ "name": "slack.exe", "private_mb": 1625, "pid": 2 }],
                 "gpu_clients": [],
             },
         }))
@@ -1376,7 +1375,7 @@ fn test_system_crash_detection_from_event_log_records() {
     assert_eq!(ls["gpu_awake"], json!(false));
     assert_eq!(ls["dpc_isr_pct"]["max"], json!(0.7));
     assert_eq!(ls["foreground"], json!("explorer.exe"));
-    assert_eq!(ls["top_memory"], json!(["claude.exe (1625 MB)"]));
+    assert_eq!(ls["top_memory"], json!(["slack.exe (1625 MB)"]));
     assert_eq!(d["events_before"][0]["kind"], json!("ui_freeze"));
     let factors = d["factors"].as_array().unwrap();
     assert!(

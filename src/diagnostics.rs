@@ -1,8 +1,9 @@
-//! Forensic Root-Cause Analysis (RCA), natural-language Q&A (`ask`),
-//! system health auditing (`diagnose`), and optional local/cloud LLM integration.
+//! Root-cause analysis of recorded events (`explain`), questions about them (`ask`) and the
+//! health audit (`diagnose`). All of it is rule-based and works offline; `explain` and `ask`
+//! can optionally hand the same data to a language model (see [`call_llm`]).
 
 use crate::config::MonitorConfig;
-use crate::events::fmt_duration;
+use crate::events::{fmt_duration, severity_rank};
 use crate::features::{fmt_bytes, get_metric, nanmedian, percentile, MetricMap};
 use crate::sampler::unix_now;
 use crate::storage::{EventRecord, Storage};
@@ -227,10 +228,11 @@ pub fn build_event_context(
     let t0 = ev.ts;
     let t1 = ev.ts_end.max(t0);
 
-    let nearby_raw = storage.query_events(t0 - pad, None, 50);
+    // Bounded on both sides: an old event must not have its neighbours crowded out by newer ones.
+    let nearby_raw = storage.query_events_between(t0 - pad, t1 + pad, 50);
     let nearby: Vec<Value> = nearby_raw
         .into_iter()
-        .filter(|e| e.id != ev.id && e.ts <= t1 + pad)
+        .filter(|e| e.id != ev.id)
         .take(15)
         .map(|e| {
             json!({
@@ -283,7 +285,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
 
     let mut lines = vec![
         format!(
-            "Event #{} — {} [{}] at {} (duration: {})",
+            "Event #{}: {} [{}] at {} (duration: {})",
             ev["id"].as_i64().unwrap_or(0),
             kind,
             sev,
@@ -390,12 +392,12 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
             if let Some(sc) = app_cores_opt {
                 if sc >= 0.7 {
                     evidence.push(format!(
-                        "`{}` consumed {:.2} CPU cores during the stall — its UI thread was executing a tight synchronous loop.",
+                        "`{}` consumed {:.2} CPU cores during the stall: its UI thread was executing a tight synchronous loop.",
                         proc_name, sc
                     ));
                 } else if sc < 0.05 {
                     evidence.push(format!(
-                        "`{}` used ~0 CPU during the stall — its UI thread was blocked waiting on an OS lock, synchronous disk/network I/O, or cross-process COM/IPC call.",
+                        "`{}` used ~0 CPU during the stall: its UI thread was blocked waiting on an OS lock, synchronous disk/network I/O, or cross-process COM/IPC call.",
                         proc_name
                     ));
                 }
@@ -455,7 +457,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     actions.push("Check GPU driver stability or press Win+Ctrl+Shift+B to reset the display driver if DWM stalls recur.".to_string());
                 }
                 "win32k_lock" => {
-                    actions.push("This app was a victim: another thread held the window manager's global (win32k) lock. Check `hang_capture.lock_census` — `kernel_busy` names threads that were executing in the kernel during the stall (likeliest holders), `lock_waiters` the other apps frozen with it.".to_string());
+                    actions.push("This app was a victim: another thread held the window manager's global (win32k) lock. In `hang_capture.lock_census`, `kernel_busy` names threads that were executing in the kernel during the stall (likeliest holders), `lock_waiters` the other apps frozen with it.".to_string());
                     actions.push("Typical holders are display reconfiguration (refresh-rate/mode changes, hybrid-GPU switches), power-plan switches, and apps that poll display/monitor settings; compare the stall time against charger plug/unplug and dGPU wake events.".to_string());
                 }
                 "power_source_change" => {
@@ -665,7 +667,25 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 "Kernel Deferred Procedure Calls (DPC) + Interrupt Service Routines (ISR) consumed {:.1}% of total CPU ({:.1}% on the busiest core).",
                 peak, core
             ));
-            root_cause.push("Kernel-mode interrupt handlers run above all normal thread priorities, starving mouse input, audio buffers, and window message queues.".to_string());
+            root_cause.push(
+                if ev["severity"] == "info" {
+                    "The load sat on one core that still had time for normal threads: at most brief hitches in audio or input handled on that core."
+                } else {
+                    "Interrupt handlers run above all normal thread priorities, so mouse input, audio buffers and window messages on the affected cores wait for them."
+                }
+                .to_string(),
+            );
+            if let Some(b) = d["longest_burst_sec"].as_f64() {
+                evidence.push(format!("Longest uninterrupted burst: {}.", fmt_duration(b)));
+            }
+            let disk = d["peak_disk_mb_s"].as_f64().unwrap_or(0.0);
+            let net = d["peak_net_mb_s"].as_f64().unwrap_or(0.0);
+            if disk >= 50.0 || net >= 10.0 {
+                evidence.push(format!(
+                    "At the same time: disk I/O up to {:.0} MB/s, network up to {:.0} MB/s.",
+                    disk, net
+                ));
+            }
             if let Some(drivers) = d["loaded_third_party_drivers"].as_array() {
                 let drv_list: Vec<&str> = drivers.iter().filter_map(|v| v.as_str()).collect();
                 if !drv_list.is_empty() {
@@ -675,10 +695,17 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     ));
                 }
             }
+            actions.push("Find the driver: record a trace while it happens (`wpr -start CPU`, then `wpr -stop dpc.etl`) and open it in Windows Performance Analyzer under DPC/ISR.".to_string());
+            actions.push(if disk >= 50.0 && net < 10.0 {
+                "The load came with heavy disk I/O: start with the storage (NVMe/RST/VMD) driver and SSD firmware.".to_string()
+            } else if net >= 10.0 && disk < 50.0 {
+                "The load came with network traffic: start with the Wi-Fi/Ethernet driver and any VPN or packet-filter driver.".to_string()
+            } else {
+                "Update network adapter, GPU (`nvlddmkm.sys`), and chipset drivers.".to_string()
+            });
             actions.push(
-                "Update network adapter, GPU (`nvlddmkm.sys`), and chipset drivers.".to_string(),
+                "On a dock or USB hub, test whether unplugging it stops the spikes.".to_string(),
             );
-            actions.push("If on Wi-Fi or USB Docks, test whether unplugging the dock or switching power plans stops the DPC spikes.".to_string());
         }
         "memory_pressure" => {
             let mut ram = detail_f64(d, &["ram_pct", "peak_ram_pct"])
@@ -1118,101 +1145,125 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
     if let Some(q) = question {
         if !q.trim().is_empty() {
             lines.push(String::new());
-            lines.push(format!("Question Focus (\"{}\"):", q));
-            lines.push("  • Evaluated using deterministic offline telemetry analyzer (configure Ollama or `OPENAI_API_KEY` for conversational LLM synthesis).".to_string());
+            lines.push(format!("Your question: \"{}\"", q));
+            lines.push("  • The built-in analysis above covers the event as a whole. For an answer to a specific question, run Ollama locally or set `ai_provider` in config.toml.".to_string());
         }
     }
     lines.join("\n")
 }
 
-/// Call Ollama (`/api/chat`) or OpenAI-compatible (`/v1/chat/completions`) endpoint.
+/// Ask the configured language model. Returns `(answer, "<provider>:<model>")`.
+///
+/// `auto` only uses a server the user runs or named: Ollama on this machine or at
+/// `ai_endpoint`, or an OpenAI-compatible server at `ai_endpoint` (without sending an API key).
+/// Telemetry goes to api.openai.com only with `ai_provider = "openai"`.
 pub fn call_llm(
     cfg: &MonitorConfig,
     system_prompt: &str,
     user_prompt: &str,
-) -> Option<(String, String)> {
+) -> Result<(String, String), String> {
     let provider = cfg.ai_provider.to_ascii_lowercase();
-    if provider == "offline" {
-        return None;
-    }
-    let timeout = Duration::from_secs_f64(cfg.ai_timeout_sec.max(1.0));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
-        .timeout(timeout)
+        .timeout(Duration::from_secs_f64(cfg.ai_timeout_sec.max(1.0)))
         .build();
+    let messages = json!([
+        { "role": "system", "content": system_prompt },
+        { "role": "user", "content": user_prompt },
+    ]);
+    match provider.as_str() {
+        "ollama" => call_ollama(&agent, cfg, &messages),
+        "openai" => {
+            let key = std::env::var(&cfg.ai_api_key_env).unwrap_or_default();
+            if key.is_empty() && cfg.ai_endpoint.is_empty() {
+                return Err(format!("{} is not set", cfg.ai_api_key_env));
+            }
+            call_openai(&agent, cfg, &messages, &key)
+        }
+        "auto" => call_ollama(&agent, cfg, &messages).or_else(|e| {
+            if cfg.ai_endpoint.is_empty() {
+                Err(e)
+            } else {
+                call_openai(&agent, cfg, &messages, "")
+            }
+        }),
+        _ => Err("language model disabled".to_string()),
+    }
+}
 
-    if provider == "auto" || provider == "ollama" {
-        let base = if cfg.ai_endpoint.is_empty() {
-            "http://127.0.0.1:11434"
-        } else {
-            cfg.ai_endpoint.trim_end_matches('/')
-        };
-        let model = if !cfg.ai_model.is_empty() {
-            cfg.ai_model.clone()
-        } else {
-            detect_ollama_model(&agent, base)?
-        };
-        let body = json!({
+fn call_ollama(
+    agent: &ureq::Agent,
+    cfg: &MonitorConfig,
+    messages: &Value,
+) -> Result<(String, String), String> {
+    let base = if cfg.ai_endpoint.is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        cfg.ai_endpoint.trim_end_matches('/')
+    };
+    let model = if cfg.ai_model.is_empty() {
+        detect_ollama_model(agent, base).ok_or_else(|| format!("no Ollama model at {}", base))?
+    } else {
+        cfg.ai_model.clone()
+    };
+    let resp = agent
+        .post(&format!("{}/api/chat", base))
+        .send_json(json!({
             "model": model,
             "stream": false,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt },
-            ],
+            "messages": messages,
             "options": { "temperature": 0.2 },
-        });
-        if let Ok(resp) = agent.post(&format!("{}/api/chat", base)).send_json(body) {
-            if let Ok(val) = resp.into_json::<Value>() {
-                if let Some(text) = val["message"]["content"].as_str() {
-                    if !text.trim().is_empty() {
-                        return Some((text.trim().to_string(), format!("ollama:{}", model)));
-                    }
-                }
-            }
-        }
-        if provider == "ollama" {
-            return None;
-        }
-    }
+        }))
+        .map_err(|e| e.to_string())?;
+    let val: Value = resp.into_json().map_err(|e| e.to_string())?;
+    answer_text(&val["message"]["content"]).map(|t| (t, format!("ollama:{}", model)))
+}
 
-    if provider == "auto" || provider == "openai" {
-        let api_key = std::env::var(&cfg.ai_api_key_env).unwrap_or_default();
-        if api_key.is_empty() && cfg.ai_endpoint.is_empty() {
-            return None;
-        }
-        let base = if cfg.ai_endpoint.is_empty() {
-            "https://api.openai.com/v1"
-        } else {
-            cfg.ai_endpoint.trim_end_matches('/')
-        };
-        let model = if cfg.ai_model.is_empty() {
-            "gpt-4o-mini"
-        } else {
-            cfg.ai_model.as_str()
-        };
-        let body = json!({
-            "model": model,
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt },
-            ],
-        });
-        let mut req = agent.post(&format!("{}/chat/completions", base));
-        if !api_key.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", api_key));
-        }
-        if let Ok(resp) = req.send_json(body) {
-            if let Ok(val) = resp.into_json::<Value>() {
-                if let Some(text) = val["choices"][0]["message"]["content"].as_str() {
-                    if !text.trim().is_empty() {
-                        return Some((text.trim().to_string(), format!("openai:{}", model)));
-                    }
-                }
-            }
-        }
+fn call_openai(
+    agent: &ureq::Agent,
+    cfg: &MonitorConfig,
+    messages: &Value,
+    api_key: &str,
+) -> Result<(String, String), String> {
+    let base = if cfg.ai_endpoint.is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        cfg.ai_endpoint.trim_end_matches('/')
+    };
+    let model = if cfg.ai_model.is_empty() {
+        "gpt-4o-mini"
+    } else {
+        cfg.ai_model.as_str()
+    };
+    let mut req = agent.post(&format!("{}/chat/completions", base));
+    if !api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api_key));
     }
-    None
+    let resp = req
+        .send_json(json!({ "model": model, "temperature": 0.2, "messages": messages }))
+        .map_err(|e| e.to_string())?;
+    let val: Value = resp.into_json().map_err(|e| e.to_string())?;
+    answer_text(&val["choices"][0]["message"]["content"]).map(|t| (t, format!("openai:{}", model)))
+}
+
+fn answer_text(v: &Value) -> Result<String, String> {
+    match v.as_str().map(str::trim) {
+        Some(t) if !t.is_empty() => Ok(t.to_string()),
+        _ => Err("the model returned an empty answer".to_string()),
+    }
+}
+
+/// What to tell the user when the model was not used: nothing in the default setup, the reason
+/// if they configured a provider.
+fn llm_failure_note(cfg: &MonitorConfig, err: &str) -> Value {
+    if matches!(cfg.ai_provider.as_str(), "ollama" | "openai") {
+        json!(format!(
+            "{} was not used ({}); this is the built-in analysis.",
+            cfg.ai_provider, err
+        ))
+    } else {
+        Value::Null
+    }
 }
 
 fn detect_ollama_model(agent: &ureq::Agent, base: &str) -> Option<String> {
@@ -1245,19 +1296,24 @@ pub fn explain_event(
         }
     }
 
+    let mut note = Value::Null;
     if !force_offline {
-        if let Some((answer, engine)) = call_llm(cfg, SYSTEM_PROMPT, &user_prompt) {
-            return Some(json!({
-                "engine": engine,
-                "explanation": answer,
-                "context": ctx,
-            }));
+        match call_llm(cfg, SYSTEM_PROMPT, &user_prompt) {
+            Ok((answer, engine)) => {
+                return Some(json!({
+                    "engine": engine,
+                    "explanation": answer,
+                    "context": ctx,
+                }))
+            }
+            Err(e) => note = llm_failure_note(cfg, &e),
         }
     }
     let explanation = offline_explain_event(&ctx, question);
     Some(json!({
         "engine": "offline-rca",
         "explanation": explanation,
+        "note": note,
         "context": ctx,
     }))
 }
@@ -1269,9 +1325,14 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
             "ui_freeze",
             &[
                 "freeze",
+                "freezing",
                 "froze",
+                "frozen",
                 "stutter",
                 "lag",
+                "lagging",
+                "laggy",
+                "slow",
                 "stall",
                 "hung",
                 "not responding",
@@ -1307,7 +1368,7 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
         ("handle_leak", &["handle", "handles", "acer"]),
         (
             "gpu_thermal",
-            &["hot", "temp", "thermal", "overheat", "gpu"],
+            &["hot", "temp", "temperature", "thermal", "overheat", "gpu"],
         ),
         (
             "gpu_battery_drain",
@@ -1332,9 +1393,25 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
         ),
     ];
 
+    // Whole words with common endings ("leak" in "leaking"): plain substring search would find
+    // "ui" in "build" and "ram" in "program".
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mentions = |w: &str| {
+        if w.contains(' ') {
+            q.contains(w)
+        } else {
+            tokens.iter().any(|t| {
+                t.strip_prefix(w)
+                    .is_some_and(|end| matches!(end, "" | "s" | "es" | "ed" | "ing"))
+            })
+        }
+    };
     let mut matched_kinds = Vec::new();
     for (k, words) in keyword_map {
-        if words.iter().any(|w| q.contains(w)) {
+        if words.iter().any(|w| mentions(w)) {
             matched_kinds.push(*k);
         }
     }
@@ -1361,7 +1438,7 @@ pub fn ask_question(
     force_offline: bool,
 ) -> Value {
     let since = unix_now() - hours * 3600.0;
-    let events = storage.query_events(since, None, 200);
+    let events = storage.query_events(since, None, 2000);
     let matched = match_question_events(&events, question);
 
     let top_ctx = matched
@@ -1377,18 +1454,22 @@ pub fn ask_question(
         "most_recent_match_context": top_ctx,
     });
 
+    let mut note = Value::Null;
     if !force_offline {
         let user_prompt = format!(
             "Answer the user's question about their Windows PC using this telemetry:\n\n{}\n\nQuestion: {}",
             serde_json::to_string_pretty(&payload).unwrap_or_default(),
             question
         );
-        if let Some((answer, engine)) = call_llm(cfg, SYSTEM_PROMPT, &user_prompt) {
-            return json!({
-                "engine": engine,
-                "answer": answer,
-                "matched_events": matched.len(),
-            });
+        match call_llm(cfg, SYSTEM_PROMPT, &user_prompt) {
+            Ok((answer, engine)) => {
+                return json!({
+                    "engine": engine,
+                    "answer": answer,
+                    "matched_events": matched.len(),
+                })
+            }
+            Err(e) => note = llm_failure_note(cfg, &e),
         }
     }
 
@@ -1396,6 +1477,7 @@ pub fn ask_question(
         return json!({
             "engine": "offline-rca",
             "answer": format!("No events recorded in the last {:.1} hours matching \"{}\".", hours, question),
+            "note": note,
             "matched_events": 0,
         });
     }
@@ -1418,21 +1500,22 @@ pub fn ask_question(
     }
     if let Some(ref tc) = top_ctx {
         lines.push(String::new());
-        lines.push("--- Deep Dive on Most Recent Matching Event ---".to_string());
+        lines.push("--- Most recent matching event ---".to_string());
         lines.push(offline_explain_event(tc, Some(question)));
     }
     json!({
         "engine": "offline-rca",
         "answer": lines.join("\n"),
+        "note": note,
         "matched_events": matched.len(),
     })
 }
 
-/// Holistic health audit across the last `hours` of recorded telemetry & events.
+/// Health audit across the last `hours` of recorded telemetry & events.
 pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -> Value {
     let now = unix_now();
     let since = now - hours * 3600.0;
-    let events = storage.query_events(since, None, 500);
+    let events = storage.query_events(since, None, 10_000);
 
     let mut by_kind: HashMap<String, Vec<&EventRecord>> = HashMap::new();
     let mut crit_count = 0usize;
@@ -1607,16 +1690,32 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap();
+        let sev = dpc
+            .iter()
+            .map(|e| e.severity.as_str())
+            .max_by_key(|s| severity_rank(s))
+            .unwrap_or("warning");
+        let core = dpc
+            .iter()
+            .filter_map(|e| e.details["dpc_max_core_pct"].as_f64())
+            .fold(0.0f64, f64::max);
         findings.push(json!({
-            "severity": "warning",
+            "severity": sev,
             "category": "dpc_storm",
             "summary": format!(
-                "{} kernel DPC/ISR interrupt storm(s) recorded (peak {:.1}% CPU)",
+                "{} period(s) of high driver interrupt load (peak {:.1}% of total CPU, {:.0}% of one core)",
                 dpc.len(),
-                worst.details["peak_pct"].as_f64().unwrap_or(0.0)
+                worst.details["peak_pct"].as_f64().unwrap_or(0.0),
+                core
             ),
             "event_id": worst.id,
         }));
+        if severity_rank(sev) >= 1 {
+            actions.push(format!(
+                "Run `resmon explain {}` to see what the driver interrupt load coincided with.",
+                worst.id
+            ));
+        }
     }
 
     if let Some(freezes) = by_kind.get("ui_freeze") {
@@ -1644,7 +1743,7 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
             "severity": "warning",
             "category": "ui_freeze",
             "summary": format!(
-                "{} UI freeze episode(s) recorded — most frequent: {}",
+                "{} UI freeze episode(s) recorded, most often: {}",
                 freezes.len(),
                 top_str
             ),
@@ -1762,7 +1861,7 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
     };
 
     let mut lines = vec![format!(
-        "System Health Audit (last {:.0}h) — Status: {} ({} events, {} critical)",
+        "System Health Audit (last {:.0}h): {} ({} events, {} critical)",
         hours,
         status,
         events.len(),

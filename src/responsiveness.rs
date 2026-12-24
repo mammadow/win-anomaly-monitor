@@ -1,9 +1,9 @@
-//! In-process HighQoS UI & compositor responsiveness probe (`ResponsivenessProbe`)
-//! and freeze coalescer (`StallTracker`).
+//! UI and compositor responsiveness probe (`ResponsivenessProbe`) and the merging of its
+//! stalls into freezes (`StallTracker`).
 //!
-//! Unlike the Python v3 helper process, Rust has no GIL: the three probe threads
-//! (`foreground`, `taskbar`, `compositor`) run directly inside the single binary
-//! at `THREAD_PRIORITY_HIGHEST` with `ThreadPowerThrottling` HighQoS disabled.
+//! Three threads probe the foreground window, the taskbar and the compositor. They run at
+//! `THREAD_PRIORITY_HIGHEST` and opt out of EcoQoS, so that a delay they measure is the
+//! target's and not their own.
 
 use crate::hangcapture;
 use crate::sampler::{mono_now, unix_now};
@@ -234,6 +234,8 @@ pub struct ThreadProbeState {
     pub timed_out: bool,
     pub hung: bool,
     pub late_ms: f64,
+    /// Worst `late_ms` since the last [`ResponsivenessProbe::poll`].
+    late_peak_ms: f64,
     pub pid: u32,
     pub tid: u32,
     pub process: String,
@@ -253,12 +255,18 @@ impl ThreadProbeState {
             timed_out: false,
             hung: false,
             late_ms: 0.0,
+            late_peak_ms: 0.0,
             pid: 0,
             tid: 0,
             process: String::new(),
             title: String::new(),
             hwnd: 0,
         }
+    }
+
+    fn set_late(&mut self, late_ms: f64) {
+        self.late_ms = late_ms;
+        self.late_peak_ms = self.late_peak_ms.max(late_ms);
     }
 
     pub fn to_json(&self) -> Value {
@@ -284,11 +292,13 @@ struct SharedProbeState {
     boosted: bool,
     threads: HashMap<String, ThreadProbeState>,
     pending_stalls: Vec<Stall>,
-    pid_names: HashMap<u32, String>,
+    /// Process name and lookup time per PID (short-lived: Windows reuses PIDs).
+    pid_names: HashMap<u32, (String, f64)>,
     /// `(source, hwnd, captured_at, capture)` produced by the `probe-capture` thread.
     captures: Vec<(String, usize, f64, Value)>,
 }
 
+const PID_NAME_TTL_SEC: f64 = 30.0;
 /// How often the capture thread looks for blocked probes.
 pub const CAPTURE_POLL_MS: u64 = 200;
 /// Minimum gap between two captures of the same thread.
@@ -478,10 +488,6 @@ impl ResponsivenessProbe {
             return;
         }
         self.stop.store(false, Ordering::SeqCst);
-        let boosted = winapi::boost_current_thread();
-        if let Ok(mut g) = self.shared.lock() {
-            g.boosted = boosted;
-        }
 
         for source in ["foreground", "taskbar", "compositor"] {
             let stop_flag = Arc::clone(&self.stop);
@@ -564,8 +570,10 @@ impl ResponsivenessProbe {
         if let Ok(mut g) = self.shared.lock() {
             stalls.append(&mut g.pending_stalls);
             self.pending_captures.append(&mut g.captures);
-            for st in g.threads.values() {
-                max_late = max_late.max(st.late_ms);
+            for st in g.threads.values_mut() {
+                // Probes run several cycles per poll, and one stuck in a call keeps its old
+                // value: take the worst since the last poll, exactly once.
+                max_late = max_late.max(std::mem::take(&mut st.late_peak_ms));
                 // Also synthesize an in-flight stall if a thread is currently blocked inside a call
                 // for longer than stall_warn_ms
                 if st.busy {
@@ -680,7 +688,7 @@ fn probe_worker_loop(
                     if let Some(st) = g.threads.get_mut(source) {
                         st.started_at = wall_start;
                         st.busy = true;
-                        st.late_ms = late_ms;
+                        st.set_late(late_ms);
                         st.process = "dwm.exe".to_string();
                     }
                 }
@@ -747,7 +755,7 @@ fn probe_worker_loop(
                             if let Some(st) = g.threads.get_mut(source) {
                                 st.started_at = wall_start;
                                 st.busy = true;
-                                st.late_ms = late_ms;
+                                st.set_late(late_ms);
                                 st.hwnd = hwnd;
                                 st.pid = pid;
                                 st.tid = tid;
@@ -825,7 +833,7 @@ fn mark_idle(shared: &Arc<Mutex<SharedProbeState>>, source: &str, ts: f64, late_
             st.latency_ms = 0.0;
             st.timed_out = false;
             st.hung = false;
-            st.late_ms = late_ms;
+            st.set_late(late_ms);
             st.hwnd = 0;
             st.pid = 0;
             st.tid = 0;
@@ -837,8 +845,10 @@ fn mark_idle(shared: &Arc<Mutex<SharedProbeState>>, source: &str, ts: f64, late_
 
 fn resolve_cached_name(shared: &Arc<Mutex<SharedProbeState>>, pid: u32) -> String {
     if let Ok(g) = shared.lock() {
-        if let Some(name) = g.pid_names.get(&pid) {
-            return name.clone();
+        if let Some((name, at)) = g.pid_names.get(&pid) {
+            if mono_now() - at < PID_NAME_TTL_SEC {
+                return name.clone();
+            }
         }
     }
     let name = winapi::process_image_name(pid).unwrap_or_default();
@@ -847,7 +857,7 @@ fn resolve_cached_name(shared: &Arc<Mutex<SharedProbeState>>, pid: u32) -> Strin
             if g.pid_names.len() > 512 {
                 g.pid_names.clear();
             }
-            g.pid_names.insert(pid, name.clone());
+            g.pid_names.insert(pid, (name.clone(), mono_now()));
         }
     }
     name

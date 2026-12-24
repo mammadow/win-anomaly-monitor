@@ -6,6 +6,7 @@ use crate::crashlog::{self, CrashTracker, LogEvent};
 use crate::detector::{AnomalyModel, Trainer};
 use crate::events::{EventManager, EventSink, LiveEventSink};
 use crate::features::{get_metric, get_metric_or, MetricMap, WindowAggregator};
+use crate::logfile;
 use crate::processes::ProcessTracker;
 use crate::responsiveness::ResponsivenessProbe;
 use crate::rules::{summarize_rates, MonitorContext, RuleEngine};
@@ -21,63 +22,94 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Append a timestamped operational log entry to `<data_dir>/monitor.log`.
-pub fn append_monitor_log(data_dir: &Path, level: &str, msg: &str) {
-    if !data_dir.as_os_str().is_empty() && !data_dir.exists() {
-        let _ = std::fs::create_dir_all(data_dir);
-    }
-    let log_path = data_dir.join("monitor.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(f, "{} [{}] {}", ts, level, msg);
-    }
-}
-
 /// Prevents two monitor daemons from writing to the same `data/` directory.
+///
+/// The lock is the open file handle: nobody else can open the file for writing while it is
+/// held, and Windows closes it when the process ends, however it ends. The PID stored inside
+/// only names the holder.
 pub struct InstanceLock {
     pub path: PathBuf,
-    held: bool,
+    file: Option<std::fs::File>,
 }
 
 impl InstanceLock {
+    const FILE_SHARE_READ: u32 = 0x1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
     pub fn new(path: PathBuf) -> Self {
-        Self { path, held: false }
+        Self { path, file: None }
     }
 
     pub fn acquire(&mut self) -> Result<(), String> {
-        if self.path.exists() {
-            if let Ok(txt) = std::fs::read_to_string(&self.path) {
-                if let Ok(pid) = txt.trim().parse::<u32>() {
-                    if pid != winapi::current_pid() && winapi::pid_exists(pid) {
-                        return Err(format!(
-                            "Monitor is already running (PID {}). Stop it first or inspect with `resmon status`.",
-                            pid
-                        ));
-                    }
-                }
-            }
-        }
+        use std::os::windows::fs::OpenOptionsExt;
+
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        std::fs::write(&self.path, winapi::current_pid().to_string())
+        let already_running = |pid: Option<u32>| {
+            format!(
+                "Monitor is already running{}. Stop it first or inspect with `resmon status`.",
+                pid.map(|p| format!(" (PID {})", p)).unwrap_or_default()
+            )
+        };
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(Self::FILE_SHARE_READ)
+            .open(&self.path)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(Self::ERROR_SHARING_VIOLATION) => {
+                return Err(already_running(self.stored_pid()));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to open lock file {}: {}",
+                    self.path.display(),
+                    e
+                ))
+            }
+        };
+        // Releases up to 4.0.0 only stored a PID. Honour it if it still belongs to a monitor;
+        // after a crash or reboot the number may have gone to an unrelated process.
+        if let Some(pid) = self.stored_pid() {
+            if pid != winapi::current_pid() && is_monitor_process(pid) {
+                return Err(already_running(Some(pid)));
+            }
+        }
+        file.set_len(0)
+            .and_then(|_| file.write_all(winapi::current_pid().to_string().as_bytes()))
             .map_err(|e| format!("Failed to write lock file {}: {}", self.path.display(), e))?;
-        self.held = true;
+        self.file = Some(file);
         Ok(())
     }
 
+    fn stored_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(&self.path)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     pub fn release(&mut self) {
-        if self.held {
+        if self.file.take().is_some() {
             let _ = std::fs::remove_file(&self.path);
-            self.held = false;
         }
     }
+}
+
+/// `true` if `pid` is a running `resmon.exe` / `resmonw.exe`.
+fn is_monitor_process(pid: u32) -> bool {
+    winapi::process_image_name(pid).is_some_and(|n| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "resmon.exe" | "resmonw.exe"
+        )
+    })
 }
 
 impl Drop for InstanceLock {
@@ -209,6 +241,8 @@ impl Monitor {
     /// Re-read the System log for new crash records this often (a bugcheck's WER dump record
     /// can land minutes after boot).
     pub const CRASH_CHECK_EVERY_SEC: f64 = 600.0;
+    /// A wall clock that moves back further than this was changed by hand or by time sync.
+    pub const CLOCK_BACK_SEC: f64 = 5.0;
 
     pub fn new(cfg: MonitorConfig) -> Result<Self, String> {
         let storage = Storage::new(&cfg.db_path())?;
@@ -283,19 +317,20 @@ impl Monitor {
         let mut lock = InstanceLock::new(self.core.cfg.lock_path());
         lock.acquire()?;
         let stale_closed = self.core.storage.close_stale_open_events();
-        append_monitor_log(
+        logfile::append(
             &self.core.cfg.data_dir,
             "INFO",
             &format!(
-                "resmon v4 started (PID {}, tray={}, closed_stale_open={})",
+                "resmon v{} started (PID {}, tray={}, closed_stale_open={})",
+                crate::VERSION,
                 winapi::current_pid(),
                 enable_tray || self.core.cfg.tray_enabled,
                 stale_closed
             ),
         );
         winapi::install_ctrl_handler(Arc::clone(&self.stop));
-        // Keep the 1 Hz sampler thread in Windows Efficiency Mode (EcoQoS) so foreground
-        // work and HighQoS `probe-*` UI responsiveness threads keep P-core priority.
+        // The sampler thread runs in Efficiency Mode (EcoQoS); only the `probe-*` threads need
+        // to be scheduled promptly.
         let _ = winapi::set_current_thread_eco_qos();
 
         if enable_tray || self.core.cfg.tray_enabled {
@@ -335,14 +370,24 @@ impl Monitor {
             }
         }
 
-        self.shutdown();
+        self.save_and_stop();
         lock.release();
+        // Windows may be ending the session and waiting for exactly this (`WM_ENDSESSION`, or a
+        // console close event). Joining the tray thread before this point would deadlock with it.
+        winapi::signal_shutdown_done();
+        self.close_threads();
         Ok(())
     }
 
     pub fn tick(&mut self) {
-        if let Ok(Some(fresh)) = self.core.trainer.poll() {
-            self.core.model = Some(fresh);
+        match self.core.trainer.poll() {
+            Ok(Some(fresh)) => self.core.model = Some(fresh),
+            Ok(None) => {}
+            Err(e) => logfile::append(
+                &self.core.cfg.data_dir,
+                "ERROR",
+                &format!("Model training failed: {}", e),
+            ),
         }
 
         if let Some(ref tray) = self.tray {
@@ -351,7 +396,7 @@ impl Monitor {
                 let enabled = tray.notifications_enabled();
                 self.core.events.notifier.enabled = enabled;
                 let _ = self.core.storage.set_notifications_enabled(enabled);
-                append_monitor_log(
+                logfile::append(
                     &self.core.cfg.data_dir,
                     "INFO",
                     &format!(
@@ -368,6 +413,11 @@ impl Monitor {
         let curr_clocks = winapi::sleep_clocks();
 
         if let Some(last_ts) = self.last_tick_ts {
+            if now < last_ts - Self::CLOCK_BACK_SEC {
+                self.on_clock_set_back(last_ts - now, now);
+                self.last_sleep_clocks = Some(curr_clocks);
+                return;
+            }
             let sleep_gap = (5.0 * self.core.cfg.sample_interval_sec).max(30.0);
             if let Some(slept) = detect_sleep_gap(
                 now - last_ts,
@@ -376,7 +426,7 @@ impl Monitor {
                 curr_clocks,
             ) {
                 self.rules.close_open_on_sleep(&mut self.core, last_ts);
-                append_monitor_log(
+                logfile::append(
                     &self.core.cfg.data_dir,
                     "INFO",
                     &format!(
@@ -444,7 +494,7 @@ impl Monitor {
                     if let Some(ref tray) = self.tray {
                         tray.set_notifications_enabled(db_enabled);
                     }
-                    append_monitor_log(
+                    logfile::append(
                         &self.core.cfg.data_dir,
                         "INFO",
                         &format!(
@@ -475,7 +525,8 @@ impl Monitor {
                     ""
                 };
                 let tip = format!(
-                    "resmon v4.0 — CPU {:.0}%, RAM {:.0}%, Commit {:.0}%{} ({} alerts{})",
+                    "resmon {}: CPU {:.0}%, RAM {:.0}%, Commit {:.0}%{} ({} alerts{})",
+                    crate::VERSION,
                     get_metric_or(&s, "cpu_pct", 0.0),
                     get_metric_or(&s, "ram_pct", 0.0),
                     get_metric_or(&s, "commit_pct", 0.0),
@@ -505,6 +556,33 @@ impl Monitor {
         }
     }
 
+    /// All schedules and open episodes are in wall-clock time. After the clock is set back they
+    /// would sit in the future, pausing sweeps, training and pruning until it caught up again.
+    fn on_clock_set_back(&mut self, by_sec: f64, now: f64) {
+        logfile::append(
+            &self.core.cfg.data_dir,
+            "INFO",
+            &format!(
+                "System clock moved back {:.0}s; restarted schedules and closed active episodes",
+                by_sec
+            ),
+        );
+        self.rules.close_open_on_sleep(&mut self.core, now);
+        self.core.sampler.prime();
+        self.core.aggregator.reset();
+        self.core.procs.reset();
+        self.rules.reset();
+        self.next_proc_sweep = 0.0;
+        self.next_flush = 0.0;
+        self.next_prune = now + Self::PRUNE_EVERY_SEC;
+        self.next_crash_check = now + Self::CRASH_CHECK_EVERY_SEC;
+        self.next_train = self
+            .next_train
+            .min(now + self.core.cfg.retrain_interval_min * 60.0);
+        self.grace_until = self.grace_until.min(now + self.core.cfg.grace_period_sec);
+        self.last_tick_ts = Some(now);
+    }
+
     /// Keep the `state.json` left by the previous session so a crash found later (once its
     /// WER dump record appears) can still report what was running just before it.
     pub fn load_pre_crash_state(&mut self) {
@@ -524,7 +602,7 @@ impl Monitor {
             }
             Err(e) => {
                 if self.crash_log_error.as_deref() != Some(e.as_str()) {
-                    append_monitor_log(
+                    logfile::append(
                         &self.core.cfg.data_dir,
                         "WARN",
                         &format!("Crash detection: cannot read the System event log: {}", e),
@@ -558,7 +636,7 @@ impl Monitor {
                 .report(&mut self.core, crash, &pre, now);
             self.crash_tracker
                 .mark_reported(&mut self.core.storage, crash);
-            append_monitor_log(
+            logfile::append(
                 &self.core.cfg.data_dir,
                 "WARN",
                 &format!("Recorded event #{}: {}", ev.id, ev.title),
@@ -594,13 +672,9 @@ impl Monitor {
         self.next_train = now + interval;
     }
 
-    pub fn shutdown(&mut self) {
-        if let Some(ref mut probe) = self.core.ui_probe {
-            probe.close();
-        }
-        if let Some(ref mut tray) = self.tray {
-            tray.close();
-        }
+    /// Close open events and write everything out. Must stay quick: at logoff Windows ends the
+    /// process a few seconds after asking it to stop.
+    pub fn save_and_stop(&mut self) {
         let now = unix_now();
         let open_list: Vec<_> = self.core.events.open_events.values().cloned().collect();
         for mut ev in open_list {
@@ -614,15 +688,25 @@ impl Monitor {
             );
         }
         self.core.storage.flush();
-        self.core.trainer.join();
         if let Some(ref sample) = self.core.last_sample {
             self.write_state_with_stopped(sample, now, true);
         }
-        append_monitor_log(
+        logfile::append(
             &self.core.cfg.data_dir,
             "INFO",
-            &format!("resmon v4 stopped cleanly (PID {})", winapi::current_pid()),
+            &format!("resmon stopped cleanly (PID {})", winapi::current_pid()),
         );
+    }
+
+    /// Stop the probe, tray and training threads.
+    fn close_threads(&mut self) {
+        if let Some(ref mut probe) = self.core.ui_probe {
+            probe.close();
+        }
+        if let Some(ref mut tray) = self.tray {
+            tray.close();
+        }
+        self.core.trainer.join();
     }
 
     pub fn write_state(&self, sample: &MetricMap, now: f64) {
@@ -684,6 +768,7 @@ impl Monitor {
         let state = json!({
             "pid": winapi::current_pid(),
             "engine": "rust-v4",
+            "version": crate::VERSION,
             "stopped": stopped,
             "started_at": self.started_at,
             "updated_at": now,

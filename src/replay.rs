@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub struct RecordingEvents {
     pub events: Vec<Event>,
+    /// Ids of the events a live monitor would have shown a notification for.
+    pub notified: Vec<i64>,
 }
 
 impl EventSink for RecordingEvents {
@@ -22,7 +24,7 @@ impl EventSink for RecordingEvents {
         title: &str,
         ts: f64,
         details: Value,
-        _notify: bool,
+        notify: bool,
     ) -> Event {
         let id = (self.events.len() + 1) as i64;
         let ev = Event {
@@ -36,6 +38,9 @@ impl EventSink for RecordingEvents {
             is_open: true,
         };
         self.events.push(ev.clone());
+        if notify {
+            self.notified.push(id);
+        }
         ev
     }
 
@@ -46,7 +51,7 @@ impl EventSink for RecordingEvents {
         title: Option<&str>,
         severity: Option<&str>,
         details: Option<Value>,
-        _notify_on_escalate: bool,
+        notify_on_escalate: bool,
     ) {
         ev.ts_end = ev.ts_end.max(ts);
         if let Some(t) = title {
@@ -55,6 +60,9 @@ impl EventSink for RecordingEvents {
         if let Some(sev) = severity {
             if severity_rank(sev) > severity_rank(&ev.severity) {
                 ev.severity = sev.to_string();
+                if notify_on_escalate {
+                    self.notified.push(ev.id);
+                }
             }
         }
         if let Some(d) = details {
@@ -96,12 +104,16 @@ impl EventSink for RecordingEvents {
     }
 
     fn point(&mut self, kind: &str, severity: &str, title: &str, ts: f64, details: Value) -> Event {
-        let mut ev = self.open(kind, severity, title, ts, details, false);
+        let mut ev = self.open(kind, severity, title, ts, details, true);
         ev.is_open = false;
         if let Some(slot) = self.events.iter_mut().find(|e| e.id == ev.id) {
             *slot = ev.clone();
         }
         ev
+    }
+
+    fn notify(&mut self, ev: &Event) {
+        self.notified.push(ev.id);
     }
 }
 

@@ -81,7 +81,7 @@ pub struct MonitorConfig {
     pub retain_windows_days: i64,
     pub retain_events_days: i64,
 
-    // AI-assisted forensic diagnostics
+    // Optional language model for `explain` / `ask`
     pub ai_provider: String,
     pub ai_endpoint: String,
     pub ai_model: String,
@@ -179,42 +179,117 @@ impl MonitorConfig {
     /// Validate all configuration parameters, returning `Err(String)` if any invariant is violated.
     pub fn validate(&self) -> Result<(), String> {
         let mut bad = Vec::new();
-        if self.sample_interval_sec <= 0.0 {
-            bad.push("sample_interval_sec must be > 0".to_string());
-        }
-        if (self.window_sec as f64) < self.sample_interval_sec {
-            bad.push("window_sec must be >= sample_interval_sec".to_string());
-        }
-        if self.process_interval_sec <= 0.0 {
-            bad.push("process_interval_sec must be > 0".to_string());
-        }
-        if !(0.0 < self.alert_quantile && self.alert_quantile < 0.5) {
-            bad.push("alert_quantile must be in (0, 0.5)".to_string());
-        }
-        if self.min_consecutive_windows < 1 {
-            bad.push("min_consecutive_windows must be >= 1".to_string());
-        }
-        if self.min_training_hours <= 0.0 {
-            bad.push("min_training_hours must be > 0".to_string());
-        }
-        if self.gpu_temp_crit_c <= self.gpu_temp_warn_c {
-            bad.push("gpu_temp_crit_c must be > gpu_temp_warn_c".to_string());
-        }
-        if !(0.0..=125.0).contains(&self.gpu_throttle_min_temp_c) {
-            bad.push("gpu_throttle_min_temp_c must be in [0, 125]".to_string());
-        }
-        if self.disk_free_crit_gb >= self.disk_free_warn_gb {
-            bad.push("disk_free_crit_gb must be < disk_free_warn_gb".to_string());
-        }
-        if self.ui_probe_interval_ms < 50 {
-            bad.push("ui_probe_interval_ms must be >= 50".to_string());
-        }
-        if (self.ui_ping_timeout_ms as f64) < self.ui_stall_warn_ms {
-            bad.push("ui_ping_timeout_ms must be >= ui_stall_warn_ms".to_string());
-        }
-        if self.ui_severe_freeze_sec <= self.ui_freeze_sustain_sec {
-            bad.push("ui_severe_freeze_sec must be > ui_freeze_sustain_sec".to_string());
-        }
+
+        // NaN fails every comparison, so test for what is allowed, not for what is not.
+        let mut positive = |name: &str, v: f64| {
+            if !(v.is_finite() && v > 0.0) {
+                bad.push(format!("{} must be > 0", name));
+            }
+        };
+        positive("sample_interval_sec", self.sample_interval_sec);
+        positive("process_interval_sec", self.process_interval_sec);
+        positive("user_idle_after_sec", self.user_idle_after_sec);
+        positive("gpu_poll_when_awake_sec", self.gpu_poll_when_awake_sec);
+        positive("gpu_poll_when_asleep_sec", self.gpu_poll_when_asleep_sec);
+        positive("min_training_hours", self.min_training_hours);
+        positive("retrain_interval_min", self.retrain_interval_min);
+        positive("ram_high_pct", self.ram_high_pct);
+        positive("commit_high_pct", self.commit_high_pct);
+        positive("net_upload_floor_mbps", self.net_upload_floor_mbps);
+        positive("ui_stall_warn_ms", self.ui_stall_warn_ms);
+        positive("ui_freeze_sustain_sec", self.ui_freeze_sustain_sec);
+        positive("dpc_storm_pct", self.dpc_storm_pct);
+        positive("background_cpu_cores", self.background_cpu_cores);
+        positive(
+            "background_cpu_sustain_sec",
+            self.background_cpu_sustain_sec,
+        );
+        positive("leak_history_hours", self.leak_history_hours);
+        positive("leak_min_history_hours", self.leak_min_history_hours);
+        positive("leak_min_growth_mb", self.leak_min_growth_mb);
+        positive("handle_leak_min_growth", self.handle_leak_min_growth);
+        positive("handle_growth_min_count", self.handle_growth_min_count);
+        positive("handle_absolute_limit", self.handle_absolute_limit);
+        positive("ai_timeout_sec", self.ai_timeout_sec);
+
+        let mut not_negative = |name: &str, v: f64| {
+            if !(v.is_finite() && v >= 0.0) {
+                bad.push(format!("{} must be >= 0", name));
+            }
+        };
+        not_negative("grace_period_sec", self.grace_period_sec);
+        not_negative("memory_sustain_sec", self.memory_sustain_sec);
+        not_negative("gpu_temp_sustain_sec", self.gpu_temp_sustain_sec);
+        not_negative(
+            "gpu_battery_wake_sustain_sec",
+            self.gpu_battery_wake_sustain_sec,
+        );
+        not_negative("disk_free_crit_gb", self.disk_free_crit_gb);
+        not_negative("net_upload_sustain_sec", self.net_upload_sustain_sec);
+        not_negative("notification_cooldown_sec", self.notification_cooldown_sec);
+
+        // A retention of 0 or less would delete the whole history on the next prune.
+        let mut at_least_one = |name: &str, v: i64| {
+            if v < 1 {
+                bad.push(format!("{} must be >= 1", name));
+            }
+        };
+        at_least_one("training_days", self.training_days);
+        at_least_one("retain_samples_days", self.retain_samples_days);
+        at_least_one("retain_windows_days", self.retain_windows_days);
+        at_least_one("retain_events_days", self.retain_events_days);
+        at_least_one("ai_context_minutes", self.ai_context_minutes);
+        at_least_one(
+            "min_consecutive_windows",
+            self.min_consecutive_windows as i64,
+        );
+        at_least_one("episode_gap_windows", self.episode_gap_windows as i64);
+
+        let mut require = |ok: bool, msg: &str| {
+            if !ok {
+                bad.push(msg.to_string());
+            }
+        };
+        require(
+            self.window_sec as f64 >= self.sample_interval_sec,
+            "window_sec must be >= sample_interval_sec",
+        );
+        require(
+            0.0 < self.alert_quantile && self.alert_quantile < 0.5,
+            "alert_quantile must be in (0, 0.5)",
+        );
+        require(
+            self.max_training_windows >= 100,
+            "max_training_windows must be >= 100",
+        );
+        require(
+            self.leak_history_hours >= self.leak_min_history_hours,
+            "leak_history_hours must be >= leak_min_history_hours",
+        );
+        require(
+            self.gpu_temp_crit_c > self.gpu_temp_warn_c,
+            "gpu_temp_crit_c must be > gpu_temp_warn_c",
+        );
+        require(
+            (0.0..=125.0).contains(&self.gpu_throttle_min_temp_c),
+            "gpu_throttle_min_temp_c must be in [0, 125]",
+        );
+        require(
+            self.disk_free_crit_gb < self.disk_free_warn_gb,
+            "disk_free_crit_gb must be < disk_free_warn_gb",
+        );
+        require(
+            self.ui_probe_interval_ms >= 50,
+            "ui_probe_interval_ms must be >= 50",
+        );
+        require(
+            self.ui_ping_timeout_ms as f64 >= self.ui_stall_warn_ms,
+            "ui_ping_timeout_ms must be >= ui_stall_warn_ms",
+        );
+        require(
+            self.ui_severe_freeze_sec > self.ui_freeze_sustain_sec,
+            "ui_severe_freeze_sec must be > ui_freeze_sustain_sec",
+        );
         if !matches!(
             self.toast_min_severity.as_str(),
             "info" | "warning" | "critical"
@@ -227,12 +302,6 @@ impl MonitorConfig {
         ) {
             bad.push("ai_provider must be 'auto', 'ollama', 'openai', or 'offline'".to_string());
         }
-        if self.ai_timeout_sec <= 0.0 {
-            bad.push("ai_timeout_sec must be > 0".to_string());
-        }
-        if self.ai_context_minutes < 1 {
-            bad.push("ai_context_minutes must be >= 1".to_string());
-        }
         if bad.is_empty() {
             Ok(())
         } else {
@@ -241,8 +310,24 @@ impl MonitorConfig {
     }
 }
 
+/// v3 settings without a v4 equivalent.
+const UNSUPPORTED_V3_KEYS: [&str; 9] = [
+    "max_event_minutes",
+    "ml_cooldown_min",
+    "ml_mature_hours",
+    "low_disk_free_percent",
+    "upload_burst_mb",
+    "upload_burst_sec",
+    "openai_api_key",
+    "efficiency_mode",
+    "log_level",
+];
+
 /// Flatten any `[section]` tables in `config.toml` and translate legacy v3 keys.
-fn flatten_and_normalize_toml(value: toml::Value) -> toml::map::Map<String, toml::Value> {
+fn flatten_and_normalize_toml(
+    value: toml::Value,
+    warnings: &mut Vec<String>,
+) -> toml::map::Map<String, toml::Value> {
     let mut raw = toml::map::Map::new();
     if let toml::Value::Table(tbl) = value {
         for (k, v) in tbl {
@@ -329,17 +414,17 @@ fn flatten_and_normalize_toml(value: toml::Value) -> toml::map::Map<String, toml
             "ollama_model" | "openai_model" => {
                 out.insert("ai_model".to_string(), v);
             }
-            // Ignored legacy v3 keys that have no effect in v4
-            "raw_retention_hours"
-            | "max_event_minutes"
-            | "ml_cooldown_min"
-            | "ml_mature_hours"
-            | "low_disk_free_percent"
-            | "upload_burst_mb"
-            | "upload_burst_sec"
-            | "openai_api_key"
-            | "efficiency_mode"
-            | "log_level" => {}
+            "raw_retention_hours" => {
+                if let Some(h) = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
+                    out.insert(
+                        "retain_samples_days".to_string(),
+                        toml::Value::Integer((h / 24.0).ceil() as i64),
+                    );
+                }
+            }
+            old if UNSUPPORTED_V3_KEYS.contains(&old) => {
+                warnings.push(format!("setting {:?} is from v3 and has no effect", old));
+            }
             _ => {
                 out.insert(k, v);
             }
@@ -348,119 +433,53 @@ fn flatten_and_normalize_toml(value: toml::Value) -> toml::map::Map<String, toml
     out
 }
 
-/// Known configuration field names for typo detection.
-fn known_fields() -> HashSet<&'static str> {
-    [
-        "data_dir",
-        "sample_interval_sec",
-        "window_sec",
-        "process_interval_sec",
-        "user_idle_after_sec",
-        "gpu_poll_when_awake_sec",
-        "gpu_poll_when_asleep_sec",
-        "training_days",
-        "min_training_hours",
-        "retrain_interval_min",
-        "max_training_windows",
-        "alert_quantile",
-        "min_consecutive_windows",
-        "episode_gap_windows",
-        "grace_period_sec",
-        "ram_high_pct",
-        "commit_high_pct",
-        "memory_sustain_sec",
-        "gpu_temp_warn_c",
-        "gpu_temp_crit_c",
-        "gpu_throttle_min_temp_c",
-        "gpu_temp_sustain_sec",
-        "gpu_battery_wake_sustain_sec",
-        "disk_free_warn_gb",
-        "disk_free_crit_gb",
-        "net_upload_floor_mbps",
-        "net_upload_sustain_sec",
-        "ui_probe_enabled",
-        "ui_probe_interval_ms",
-        "ui_ping_timeout_ms",
-        "ui_stall_warn_ms",
-        "ui_freeze_sustain_sec",
-        "ui_severe_freeze_sec",
-        "ui_hang_capture",
-        "dpc_storm_pct",
-        "cmdline_attribution",
-        "background_cpu_cores",
-        "background_cpu_sustain_sec",
-        "leak_history_hours",
-        "leak_min_history_hours",
-        "leak_min_growth_mb",
-        "handle_leak_min_growth",
-        "handle_growth_min_count",
-        "handle_absolute_limit",
-        "ignore_processes",
-        "toast_notifications",
-        "toast_min_severity",
-        "notification_cooldown_sec",
-        "tray_enabled",
-        "retain_samples_days",
-        "retain_windows_days",
-        "retain_events_days",
-        "ai_provider",
-        "ai_endpoint",
-        "ai_model",
-        "ai_api_key_env",
-        "ai_timeout_sec",
-        "ai_context_minutes",
-    ]
-    .into_iter()
-    .collect()
+/// Setting names accepted in `config.toml` (after legacy keys are translated).
+pub fn known_fields() -> HashSet<String> {
+    match serde_json::to_value(MonitorConfig::default()) {
+        Ok(serde_json::Value::Object(m)) => m.into_iter().map(|(k, _)| k).collect(),
+        _ => HashSet::new(),
+    }
 }
 
-/// Load `MonitorConfig` from `path`, or auto-discover `config.toml` / `data/` from CWD
-/// or the project directory when invoked globally via `PATH`.
+/// [`load_config_with_warnings`], printing the warnings to stderr.
 pub fn load_config(path: Option<&Path>) -> Result<MonitorConfig, String> {
-    let mut cfg = MonitorConfig::default();
-
-    let (target_config, inferred_data_dir) = if let Some(explicit) = path {
-        (explicit.to_path_buf(), None)
-    } else {
-        let cwd_cfg = PathBuf::from("config.toml");
-        let cwd_data = PathBuf::from("data");
-        if cwd_cfg.exists()
-            || cwd_data.join("metrics.db").exists()
-            || cwd_data.join("state.json").exists()
-        {
-            (cwd_cfg, None)
-        } else if let Some(repo_dir) = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from) {
-            let repo_cfg = repo_dir.join("config.toml");
-            let repo_data = repo_dir.join("data");
-            if repo_cfg.exists() || repo_data.exists() {
-                (repo_cfg, Some(repo_data))
-            } else {
-                (cwd_cfg, None)
-            }
-        } else {
-            (cwd_cfg, None)
-        }
-    };
-
-    if let Some(d) = inferred_data_dir {
-        cfg.data_dir = d;
+    let (cfg, warnings) = load_config_with_warnings(path)?;
+    for w in &warnings {
+        eprintln!("WARN: {}", w);
     }
+    Ok(cfg)
+}
+
+/// Load `MonitorConfig` from `path`, or auto-discover `config.toml` / `data/` from the current
+/// directory or the project directory (when run from elsewhere via `PATH`). Also returns
+/// warnings about settings that are unknown or have no effect.
+pub fn load_config_with_warnings(
+    path: Option<&Path>,
+) -> Result<(MonitorConfig, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let (target_config, default_data_dir) = locate_config(path);
+    if path.is_some() && !target_config.is_file() {
+        return Err(format!("Config file {} not found", target_config.display()));
+    }
+    let mut cfg = MonitorConfig {
+        data_dir: default_data_dir,
+        ..MonitorConfig::default()
+    };
 
     if target_config.exists() {
         let content = std::fs::read_to_string(&target_config)
             .map_err(|e| format!("Failed to read {}: {}", target_config.display(), e))?;
         let raw_val: toml::Value = toml::from_str(&content)
             .map_err(|e| format!("Failed to parse {}: {}", target_config.display(), e))?;
-        let flat = flatten_and_normalize_toml(raw_val);
+        let flat = flatten_and_normalize_toml(raw_val, &mut warnings);
         let known = known_fields();
         for key in flat.keys() {
             if !known.contains(key.as_str()) {
-                eprintln!(
-                    "WARN: Unknown setting in {}: {:?}",
-                    target_config.display(),
-                    key
-                );
+                warnings.push(format!("unknown setting {:?}", key));
             }
+        }
+        for w in &mut warnings {
+            *w = format!("{}: {}", target_config.display(), w);
         }
         let default_fallback_data = cfg.data_dir.clone();
         let has_data_dir = flat.contains_key("data_dir");
@@ -479,9 +498,33 @@ pub fn load_config(path: Option<&Path>) -> Result<MonitorConfig, String> {
         }
     }
 
+    cfg.validate()?;
     if !cfg.data_dir.exists() {
         let _ = std::fs::create_dir_all(&cfg.data_dir);
     }
-    cfg.validate()?;
-    Ok(cfg)
+    Ok((cfg, warnings))
+}
+
+/// `(config.toml path, data directory used unless the config sets one)`. Without an explicit
+/// path this is the first of the current directory, the executable's directory and the source
+/// checkout that holds a config or recorded data.
+pub fn locate_config(path: Option<&Path>) -> (PathBuf, PathBuf) {
+    if let Some(explicit) = path {
+        return (explicit.to_path_buf(), PathBuf::from("data"));
+    }
+    let in_use = |dir: &Path| {
+        dir.join("config.toml").exists()
+            || dir.join("data").join("metrics.db").exists()
+            || dir.join("data").join("state.json").exists()
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let source_dir = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    [Some(PathBuf::new()), exe_dir, source_dir]
+        .into_iter()
+        .flatten()
+        .find(|dir| in_use(dir))
+        .map(|dir| (dir.join("config.toml"), dir.join("data")))
+        .unwrap_or_else(|| (PathBuf::from("config.toml"), PathBuf::from("data")))
 }

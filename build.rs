@@ -1,5 +1,5 @@
 //! Windows build script embedding PE `VS_VERSION_INFO`, an `asInvoker` + Win10/11
-//! DPI-aware application manifest, and a crisp native `.ico` into `resmon.exe` and `resmonw.exe`.
+//! DPI-aware application manifest, and an icon into `resmon.exe` and `resmonw.exe`.
 
 use std::env;
 use std::fs;
@@ -24,8 +24,19 @@ fn main() {
     let res_path = out_dir.join("resmon.res");
 
     fs::write(&ico_path, generate_resmon_ico()).expect("write resmon.ico");
-    fs::write(&manifest_path, MANIFEST_XML).expect("write resmon.manifest");
-    fs::write(&rc_path, RC_SCRIPT).expect("write resmon.rc");
+    let version = |part: &str| {
+        env::var(format!("CARGO_PKG_VERSION_{}", part)).unwrap_or_else(|_| "0".to_string())
+    };
+    let (major, minor, patch) = (version("MAJOR"), version("MINOR"), version("PATCH"));
+    let dotted = format!("{major}.{minor}.{patch}.0");
+    let commas = format!("{major},{minor},{patch},0");
+    let fill = |template: &str| {
+        template
+            .replace("@VERSION@", &dotted)
+            .replace("@VERSION_COMMAS@", &commas)
+    };
+    fs::write(&manifest_path, fill(MANIFEST_XML)).expect("write resmon.manifest");
+    fs::write(&rc_path, fill(RC_SCRIPT)).expect("write resmon.rc");
 
     let status = Command::new(&rc_exe)
         .current_dir(&out_dir)
@@ -122,9 +133,7 @@ fn to_space_safe_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Generate a crisp multi-resolution (`16, 20, 24, 32, 48, 64, 128`) 32-bit ARGB ICO
-/// featuring a 4x4 supersampled midnight-navy squircle badge, bright cyan border,
-/// and glowing telemetry ECG waveform.
+/// Draw the app icon (a pulse line on a dark rounded square) at every size Windows asks for.
 fn generate_resmon_ico() -> Vec<u8> {
     const SIZES: [usize; 7] = [16, 20, 24, 32, 48, 64, 128];
 
@@ -235,7 +244,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 fn render_icon_rgba(size: usize) -> Vec<u8> {
-    // 4x4 subpixel MSAA grid keeps edges & thin 16x16 telemetry peaks sharp
+    // 4x4 supersampling keeps the pulse line readable at 16x16.
     const SUB: usize = 4;
     let mut bgra = vec![0u8; size * size * 4];
     let inv_size = 2.0 / (size as f32);
@@ -281,13 +290,13 @@ fn render_icon_rgba(size: usize) -> Vec<u8> {
                         continue;
                     }
 
-                    // Midnight-navy top-to-bottom interior gradient
+                    // Dark blue vertical gradient
                     let grad_t = ((ny + 0.90) / 1.80).clamp(0.0, 1.0);
                     let mut r = 20.0 * (1.0 - grad_t) + 10.0 * grad_t;
                     let mut g = 33.0 * (1.0 - grad_t) + 18.0 * grad_t;
                     let mut b = 61.0 * (1.0 - grad_t) + 36.0 * grad_t;
 
-                    // Crisp electric-cyan outer rim (#06B6D4 -> #38BDF8)
+                    // Cyan rim (#06B6D4 -> #38BDF8)
                     let rim_t =
                         smoothstep(-border_w - px_unit * 0.45, -border_w + px_unit * 0.45, sd);
                     if rim_t > 0.0 {
@@ -299,7 +308,7 @@ fn render_icon_rgba(size: usize) -> Vec<u8> {
                         b = b * (1.0 - rim_t) + rim_b * rim_t;
                     }
 
-                    // ECG waveform glow + luminous mint-white core
+                    // Pulse line with a soft glow
                     let mut min_d = f32::MAX;
                     for seg in ecg_pts.windows(2) {
                         min_d = min_d.min(seg_dist(nx, ny, seg[0].0, seg[0].1, seg[1].0, seg[1].1));
@@ -313,7 +322,7 @@ fn render_icon_rgba(size: usize) -> Vec<u8> {
                     let wave_t =
                         1.0 - smoothstep(core_r - px_unit * 0.35, core_r + px_unit * 0.35, min_d);
                     if wave_t > 0.0 {
-                        // Subtle left-to-right cyan -> bright emerald-mint highlight
+                        // Cyan to green, left to right
                         let wt = ((nx + 0.64) / 1.28).clamp(0.0, 1.0);
                         let wr = 110.0 * (1.0 - wt) + 150.0 * wt;
                         let wg = 242.0 * (1.0 - wt) + 255.0 * wt;
@@ -347,8 +356,8 @@ fn render_icon_rgba(size: usize) -> Vec<u8> {
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="4.0.0.0" processorArchitecture="*" name="win-anomaly-monitor.resmon" type="win32"/>
-  <description>resmon v4.0 Windows Anomaly and Resource Monitor</description>
+  <assemblyIdentity version="@VERSION@" processorArchitecture="*" name="win-anomaly-monitor.resmon" type="win32"/>
+  <description>resmon: Windows resource and anomaly monitor</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -374,8 +383,8 @@ const RC_SCRIPT: &str = r#"1 ICON "resmon.ico"
 1 24 "resmon.manifest"
 
 1 VERSIONINFO
-FILEVERSION     4,0,0,0
-PRODUCTVERSION  4,0,0,0
+FILEVERSION     @VERSION_COMMAS@
+PRODUCTVERSION  @VERSION_COMMAS@
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -387,13 +396,13 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "win-anomaly-monitor\0"
-            VALUE "FileDescription",  "Windows 11 Anomaly & Resource Monitor\0"
-            VALUE "FileVersion",      "4.0.0.0\0"
+            VALUE "FileDescription",  "Resource and Anomaly Monitor\0"
+            VALUE "FileVersion",      "@VERSION@\0"
             VALUE "InternalName",     "resmon\0"
             VALUE "LegalCopyright",   "MIT License\0"
             VALUE "OriginalFilename", "resmon.exe\0"
             VALUE "ProductName",      "resmon\0"
-            VALUE "ProductVersion",   "4.0.0\0"
+            VALUE "ProductVersion",   "@VERSION@\0"
         END
     END
     BLOCK "VarFileInfo"

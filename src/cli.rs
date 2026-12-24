@@ -1,12 +1,13 @@
 //! Command-line interface (`run`, `status`, `report`, `explain`, `ask`,
 //! `diagnose`, `tune`, `top`, `reset`).
 
-use crate::config::{load_config, MonitorConfig};
+use crate::config::{load_config_with_warnings, locate_config, MonitorConfig};
 use crate::diagnostics::{
     ask_question, audit_system_health, build_event_context, explain_event, SYSTEM_PROMPT,
 };
-use crate::engine::{read_state_file, Monitor};
+use crate::engine::{read_state_file, InstanceLock, Monitor};
 use crate::events::fmt_duration;
+use crate::logfile;
 use crate::replay::tune_grid;
 use crate::sampler::unix_now;
 use crate::storage::{db_summary, Storage};
@@ -20,8 +21,8 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "resmon",
-    version = "4.0.0",
-    about = "Lightweight Windows 11 resource & anomaly monitor (pure Rust v4.0)"
+    version = crate::VERSION,
+    about = "Resource and anomaly monitor for Windows 11"
 )]
 pub struct CliArgs {
     /// Path to config.toml
@@ -34,13 +35,13 @@ pub struct CliArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run the background monitoring daemon (default command)
+    /// Run the monitor (default command)
     Run {
         /// Show a live system tray icon in the Windows notification area
         #[arg(long = "tray")]
         tray: bool,
     },
-    /// Show live monitor state, telemetry summary, and model readiness
+    /// Show the running monitor's state, current readings and model readiness
     Status,
     /// Show recent anomaly and safety events
     Report {
@@ -53,11 +54,15 @@ pub enum Commands {
         /// Show detailed JSON fields for each event
         #[arg(short = 'v', long = "verbose")]
         verbose: bool,
+        /// Show at most this many events, newest first
+        #[arg(short = 'n', long = "limit", default_value_t = 200,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
         /// Output machine-readable JSON
         #[arg(long = "json")]
         json_out: bool,
     },
-    /// Root-cause analysis for a specific (or latest) event
+    /// Explain the likely cause of one event (default: the latest)
     Explain {
         /// Event ID (e.g. `42` or `#42`) or `latest`
         #[arg(default_value = "latest")]
@@ -68,10 +73,10 @@ pub enum Commands {
         /// Optional follow-up question about this event
         #[arg(short = 'q', long = "question")]
         question: Option<String>,
-        /// Force deterministic offline RCA (skip Ollama / OpenAI)
+        /// Use the built-in analysis only, never a language model
         #[arg(long = "offline")]
         offline: bool,
-        /// Export the full LLM forensic prompt + JSON telemetry packet
+        /// Print the language-model prompt and telemetry JSON without sending it
         #[arg(long = "prompt")]
         prompt: bool,
         /// Output machine-readable JSON
@@ -81,7 +86,7 @@ pub enum Commands {
         #[arg(long = "wait", hide = true)]
         wait: bool,
     },
-    /// Ask a natural-language diagnostic question about recent system behavior
+    /// Answer a question about recent events ("why did my PC freeze?")
     Ask {
         /// Question (e.g. "why did my PC freeze?" or "what is eating RAM?")
         #[arg(required = true)]
@@ -89,14 +94,14 @@ pub enum Commands {
         /// Lookback window in hours (default: 24)
         #[arg(short = 'H', long = "hours", default_value_t = 24.0)]
         hours: f64,
-        /// Force deterministic offline analyzer
+        /// Use the built-in analysis only, never a language model
         #[arg(long = "offline")]
         offline: bool,
         /// Output machine-readable JSON
         #[arg(long = "json")]
         json_out: bool,
     },
-    /// Holistic system health audit & prioritized action plan
+    /// Health summary of the recorded events with suggested actions
     Diagnose {
         /// Lookback window in hours (default: 24)
         #[arg(short = 'H', long = "hours", default_value_t = 24.0)]
@@ -105,15 +110,15 @@ pub enum Commands {
         #[arg(long = "json")]
         json_out: bool,
     },
-    /// Replay recorded history across sensitivity settings
+    /// Show how many events other sensitivity settings would have produced
     Tune {
         /// Days of history to replay (default: all)
         #[arg(short = 'd', long = "days")]
         days: Option<f64>,
     },
-    /// Launch interactive live terminal dashboard
+    /// Live terminal dashboard
     Top,
-    /// Delete learned model and recorded history
+    /// Delete the learned model and the recorded history
     Reset {
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
@@ -144,23 +149,45 @@ pub enum Commands {
 }
 
 pub fn run_cli(args: CliArgs) -> i32 {
-    let cfg = match load_config(args.config.as_deref()) {
-        Ok(c) => c,
+    let command = args.command.unwrap_or(Commands::Run { tray: false });
+    // `resmonw.exe` has no console, so what the daemon has to say about its config must also
+    // reach monitor.log.
+    let is_daemon = matches!(command, Commands::Run { .. });
+    let (cfg, warnings) = match load_config_with_warnings(args.config.as_deref()) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("{}", e);
+            if is_daemon {
+                let (_, data_dir) = locate_config(args.config.as_deref());
+                logfile::append(&data_dir, "ERROR", &format!("Not started: {}", e));
+            }
             return 2;
         }
     };
+    for w in &warnings {
+        eprintln!("WARN: {}", w);
+        if is_daemon {
+            logfile::append(&cfg.data_dir, "WARN", w);
+        }
+    }
 
-    match args.command.unwrap_or(Commands::Run { tray: false }) {
+    match command {
         Commands::Run { tray } => cmd_run(cfg, tray),
         Commands::Status => cmd_status(&cfg),
         Commands::Report {
             hours,
             kind,
             verbose,
+            limit,
             json_out,
-        } => cmd_report(&cfg, hours, kind.as_deref(), verbose, json_out),
+        } => cmd_report(
+            &cfg,
+            hours,
+            kind.as_deref(),
+            limit as usize,
+            verbose,
+            json_out,
+        ),
         Commands::Explain {
             target,
             kind,
@@ -254,15 +281,7 @@ pub fn cmd_run(cfg: MonitorConfig, tray: bool) -> i32 {
     let data_dir = cfg.data_dir.clone();
     let append_err = |msg: &str| {
         eprintln!("{}", msg);
-        let log_path = data_dir.join("monitor.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = std::io::Write::write_fmt(&mut f, format_args!("{} [ERROR] {}\n", ts, msg));
-        }
+        logfile::append(&data_dir, "ERROR", msg);
     };
     let mut mon = match Monitor::new(cfg) {
         Ok(m) => m,
@@ -456,6 +475,7 @@ pub fn cmd_report(
     cfg: &MonitorConfig,
     hours: f64,
     kind: Option<&str>,
+    limit: usize,
     verbose: bool,
     json_out: bool,
 ) -> i32 {
@@ -471,19 +491,33 @@ pub fn cmd_report(
         }
     };
     let since = unix_now() - hours * 3600.0;
-    let rows = st.query_events(since, kind, 200);
+    let mut rows = st.query_events(since, kind, limit + 1);
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
         );
+        if truncated {
+            eprintln!("Only the newest {} events are shown; raise --limit.", limit);
+        }
         return 0;
     }
     if rows.is_empty() {
         println!("No events in the last {:.0} h.", hours);
         return 0;
     }
-    println!("Events in the last {:.0} h ({}):\n", hours, rows.len());
+    println!(
+        "Events in the last {:.0} h ({}{}):\n",
+        hours,
+        rows.len(),
+        if truncated {
+            " newest; use --limit to see more"
+        } else {
+            ""
+        }
+    );
     for r in rows {
         let t_str = Local
             .timestamp_opt(r.ts as i64, 0)
@@ -576,13 +610,17 @@ pub fn cmd_explain(
     if json_out {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
     } else {
-        println!(
-            "[Diagnostics Engine: {}]\n",
-            res["engine"].as_str().unwrap_or("offline-rca")
-        );
+        println!("[{}]\n", res["engine"].as_str().unwrap_or("offline-rca"));
+        print_note(&res);
         println!("{}", res["explanation"].as_str().unwrap_or(""));
     }
     0
+}
+
+fn print_note(res: &serde_json::Value) {
+    if let Some(note) = res["note"].as_str() {
+        eprintln!("{}\n", note);
+    }
 }
 
 pub fn cmd_ask(
@@ -607,10 +645,8 @@ pub fn cmd_ask(
     if json_out {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
     } else {
-        println!(
-            "[Diagnostics Engine: {}]\n",
-            res["engine"].as_str().unwrap_or("offline-rca")
-        );
+        println!("[{}]\n", res["engine"].as_str().unwrap_or("offline-rca"));
+        print_note(&res);
         println!("{}", res["answer"].as_str().unwrap_or(""));
     }
     0
@@ -700,6 +736,12 @@ pub fn cmd_reset(cfg: &MonitorConfig, yes: bool) -> i32 {
             return 0;
         }
     }
+    // Deleting files under a running monitor would leave it half reset.
+    let mut lock = InstanceLock::new(cfg.lock_path());
+    if let Err(e) = lock.acquire() {
+        eprintln!("{}", e);
+        return 1;
+    }
     for p in [
         cfg.db_path(),
         cfg.model_path(),
@@ -711,11 +753,7 @@ pub fn cmd_reset(cfg: &MonitorConfig, yes: bool) -> i32 {
             let target = PathBuf::from(format!("{}{}", p.display(), ext));
             if target.exists() {
                 if let Err(e) = std::fs::remove_file(&target) {
-                    eprintln!(
-                        "Could not remove {} (is the monitor running?): {}",
-                        target.display(),
-                        e
-                    );
+                    eprintln!("Could not remove {}: {}", target.display(), e);
                     return 1;
                 }
             }

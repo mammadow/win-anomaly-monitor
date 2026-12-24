@@ -1403,18 +1403,58 @@ pub fn set_current_thread_eco_qos() -> bool {
 static CTRL_STOP_FLAG: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
     std::sync::Mutex::new(None);
 
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: DWORD) -> BOOL {
-    if let Ok(g) = CTRL_STOP_FLAG.try_lock() {
-        if let Some(ref flag) = *g {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            return 1;
-        }
-    }
-    0
+/// `false` while a monitor that asked for [`install_ctrl_handler`] still has data to save.
+static SHUTDOWN_DONE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(true), std::sync::Condvar::new());
+
+fn set_shutdown_done(done: bool) {
+    let mut g = SHUTDOWN_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+    *g = done;
+    SHUTDOWN_DONE.1.notify_all();
 }
 
-/// Register a Windows console Ctrl+C / Close handler that sets `stop` for graceful shutdown.
+/// Tell [`wait_for_shutdown`] that everything is saved and the process may end.
+pub fn signal_shutdown_done() {
+    set_shutdown_done(true);
+}
+
+/// Block until the monitor has saved its state or `timeout` passes. Windows terminates the
+/// process as soon as a console-close handler or `WM_ENDSESSION` returns, so both call this
+/// after setting the stop flag. Returns whether the monitor finished in time.
+pub fn wait_for_shutdown(timeout: std::time::Duration) -> bool {
+    let g = SHUTDOWN_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (g, _) = SHUTDOWN_DONE
+        .1
+        .wait_timeout_while(g, timeout, |done| !*done)
+        .unwrap_or_else(|e| e.into_inner());
+    *g
+}
+
+/// Windows allows about 5 s for these handlers before it ends the process anyway.
+pub const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_millis(4500);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: DWORD) -> BOOL {
+    const CTRL_CLOSE_EVENT: DWORD = 2;
+    const CTRL_LOGOFF_EVENT: DWORD = 5;
+    const CTRL_SHUTDOWN_EVENT: DWORD = 6;
+    let flag = CTRL_STOP_FLAG.try_lock().ok().and_then(|g| g.clone());
+    let Some(flag) = flag else {
+        return 0;
+    };
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    if matches!(
+        ctrl_type,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        wait_for_shutdown(SHUTDOWN_WAIT);
+    }
+    1
+}
+
+/// Register a console Ctrl+C / close handler that sets `stop`. The caller must report the end
+/// of its shutdown with [`signal_shutdown_done`].
 pub fn install_ctrl_handler(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    set_shutdown_done(false);
     if let Ok(mut g) = CTRL_STOP_FLAG.lock() {
         let first_install = g.is_none();
         *g = Some(stop);
@@ -2083,14 +2123,16 @@ impl NvmlClient {
                 .ok()
                 .map(|s| *s);
 
+            // Only `_v2` and `_v3` fill `NvmlProcessInfo`; the unversioned export uses an older,
+            // smaller struct.
             let fn_get_comp_procs = lib
                 .get(b"nvmlDeviceGetComputeRunningProcesses_v3\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetComputeRunningProcesses\0"))
+                .or_else(|_| lib.get(b"nvmlDeviceGetComputeRunningProcesses_v2\0"))
                 .ok()
                 .map(|s| *s);
             let fn_get_gfx_procs = lib
                 .get(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetGraphicsRunningProcesses\0"))
+                .or_else(|_| lib.get(b"nvmlDeviceGetGraphicsRunningProcesses_v2\0"))
                 .ok()
                 .map(|s| *s);
 

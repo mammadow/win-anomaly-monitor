@@ -12,7 +12,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 pub const K_NEIGHBOURS: usize = 10;
 pub const LOCAL_FLOOR: f64 = 1.5;
@@ -804,13 +803,11 @@ impl Trainer {
         let res_slot = Arc::clone(&self.result);
         self.handle = Some(std::thread::spawn(move || {
             let _ = crate::winapi::set_current_thread_eco_qos();
-            let t0 = Instant::now();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let data = load()?;
                 let (ts, raw) = data;
                 let model = fit_model(&raw, Some(&ts), alert_quantile, window_sec, K_NEIGHBOURS);
                 let _ = model.save(&path);
-                let _elapsed = t0.elapsed();
                 Some(model)
             }));
             match outcome {

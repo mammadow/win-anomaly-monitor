@@ -1,4 +1,4 @@
-//! Entry point for `resmon` v4.0 CLI and background daemon.
+//! Console entry point (`resmon.exe`): the CLI, the dashboard and a foreground monitor.
 
 use clap::Parser;
 use resmon::cli::{run_cli, CliArgs};

@@ -1,10 +1,10 @@
-//! SQLite WAL persistence (`Storage`) 100% compatible with `data/metrics.db` (schema v3).
+//! SQLite (WAL) persistence of samples, windows and events in `data/metrics.db` (schema v3).
 
 use crate::features::{get_metric, MetricMap, FEATURE_NAMES, NUM_FEATURES};
 use crate::sampler::unix_now;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
-use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SCHEMA_VERSION: i32 = 3;
+/// Rows kept in memory while the database cannot be written (1 h of 1 Hz samples).
+const MAX_BUFFERED_ROWS: usize = 3600;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const META_NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
 
 pub const SAMPLE_COLUMNS: [&str; 27] = [
@@ -105,9 +108,10 @@ impl Storage {
             }
         }
         let conn = Connection::open(path).map_err(|e| format!("SQLite open failed: {}", e))?;
-        conn.busy_timeout(Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=4194304;",
+        );
 
         let mut st = Self {
             path: path.to_path_buf(),
@@ -123,11 +127,8 @@ impl Storage {
 
     /// Open an existing database in read-only mode (no schema migrations or WAL writes).
     pub fn open_readonly(path: &Path) -> Result<Self, String> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)
-            .map_err(|e| format!("SQLite read-only open failed: {}", e))?;
-        conn.busy_timeout(Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_conn(path).map_err(|e| format!("SQLite read-only open failed: {}", e))?;
         let sample_cols = detect_sample_columns(&conn);
         Ok(Self {
             path: path.to_path_buf(),
@@ -148,16 +149,7 @@ impl Storage {
         }
         self.last_err_log = Some(now);
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let log_path = data_dir.join("monitor.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            use std::io::Write;
-            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f, "{} [ERROR] [storage] {}", ts, msg);
-        }
+        crate::logfile::append(data_dir, "ERROR", &format!("[storage] {}", msg));
     }
 
     /// Close any events left `is_open = 1` in SQLite from a previously crashed or
@@ -291,72 +283,36 @@ impl Storage {
         self.window_buf.push(row);
     }
 
+    /// Write buffered samples and windows in one transaction. On failure the rows stay
+    /// buffered for the next flush (up to [`MAX_BUFFERED_ROWS`], oldest dropped first).
     pub fn flush(&mut self) {
         if self.sample_buf.is_empty() && self.window_buf.is_empty() {
             return;
         }
-        let mut first_err: Option<String> = None;
-        match self.conn.transaction() {
-            Ok(tx) => {
-                if !self.sample_buf.is_empty() {
-                    let cols_str = SAMPLE_COLUMNS.join(", ");
-                    let placeholders = vec!["?"; SAMPLE_COLUMNS.len()].join(", ");
-                    let sql = format!(
-                        "INSERT OR REPLACE INTO samples ({}) VALUES ({})",
-                        cols_str, placeholders
-                    );
-                    match tx.prepare_cached(&sql) {
-                        Ok(mut stmt) => {
-                            for row in self.sample_buf.drain(..) {
-                                if let Err(e) = stmt.execute(params_from_iter(row.iter())) {
-                                    if first_err.is_none() {
-                                        first_err = Some(format!("sample insert failed: {}", e));
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            first_err = Some(format!("sample prepare failed: {}", e));
-                        }
-                    }
-                }
-                if !self.window_buf.is_empty() {
-                    let cols_str = WINDOW_COLUMNS.join(", ");
-                    let placeholders = vec!["?"; WINDOW_COLUMNS.len()].join(", ");
-                    let sql = format!(
-                        "INSERT OR REPLACE INTO windows ({}) VALUES ({})",
-                        cols_str, placeholders
-                    );
-                    match tx.prepare_cached(&sql) {
-                        Ok(mut stmt) => {
-                            for row in self.window_buf.drain(..) {
-                                if let Err(e) = stmt.execute(params_from_iter(row.iter())) {
-                                    if first_err.is_none() {
-                                        first_err = Some(format!("window insert failed: {}", e));
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(format!("window prepare failed: {}", e));
-                            }
-                        }
-                    }
-                }
-                if let Err(e) = tx.commit() {
-                    if first_err.is_none() {
-                        first_err = Some(format!("flush commit failed: {}", e));
-                    }
-                }
+        match self.try_flush() {
+            Ok(()) => {
+                self.sample_buf.clear();
+                self.window_buf.clear();
             }
             Err(e) => {
-                first_err = Some(format!("flush transaction failed: {}", e));
+                self.log_error(&format!("flush failed (rows kept for a retry): {}", e));
+                for buf in [&mut self.sample_buf, &mut self.window_buf] {
+                    let excess = buf.len().saturating_sub(MAX_BUFFERED_ROWS);
+                    buf.drain(..excess);
+                }
             }
         }
-        if let Some(msg) = first_err {
-            self.log_error(&msg);
-        }
+    }
+
+    fn try_flush(&mut self) -> rusqlite::Result<()> {
+        // Take the write lock up front: a deferred transaction could wait out the busy timeout
+        // once per row.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_rows(&tx, "samples", &SAMPLE_COLUMNS, &self.sample_buf)?;
+        insert_rows(&tx, "windows", &WINDOW_COLUMNS, &self.window_buf)?;
+        tx.commit()
     }
 
     pub fn insert_event(
@@ -410,8 +366,7 @@ impl Storage {
             "SELECT ts, {} FROM windows WHERE ts >= ?1 ORDER BY ts",
             cols
         );
-        let conn = Connection::open(path).ok()?;
-        let _ = conn.busy_timeout(Duration::from_secs(10));
+        let conn = open_readonly_conn(path).ok()?;
         let mut stmt = conn.prepare(&sql).ok()?;
         let mut rows_iter = stmt.query([cutoff]).ok()?;
 
@@ -573,7 +528,8 @@ impl Storage {
             }
         }
         if rows_vec.len() > max_rows && max_rows > 0 {
-            let step = (rows_vec.len() / max_rows).max(1);
+            // Round up, or the tail of the range would be cut off instead of thinned out.
+            let step = rows_vec.len().div_ceil(max_rows);
             rows_vec = rows_vec.into_iter().step_by(step).take(max_rows).collect();
         }
         rows_vec
@@ -597,46 +553,65 @@ impl Storage {
     }
 
     pub fn prune(&mut self, samples_days: i64, windows_days: i64, events_days: i64) {
-        let now = unix_now();
-        let mut err_msg: Option<String> = None;
-        match self.conn.transaction() {
-            Ok(tx) => {
-                if let Err(e) = tx.execute(
-                    "DELETE FROM samples WHERE ts < ?1",
-                    [now - (samples_days as f64) * 86400.0],
-                ) {
-                    err_msg = Some(format!("prune samples failed: {}", e));
-                }
-                if let Err(e) = tx.execute(
-                    "DELETE FROM windows WHERE ts < ?1",
-                    [now - (windows_days as f64) * 86400.0],
-                ) {
-                    if err_msg.is_none() {
-                        err_msg = Some(format!("prune windows failed: {}", e));
-                    }
-                }
-                if let Err(e) = tx.execute(
-                    "DELETE FROM events WHERE ts_start < ?1 AND is_open = 0",
-                    [now - (events_days as f64) * 86400.0],
-                ) {
-                    if err_msg.is_none() {
-                        err_msg = Some(format!("prune events failed: {}", e));
-                    }
-                }
-                if let Err(e) = tx.commit() {
-                    if err_msg.is_none() {
-                        err_msg = Some(format!("prune commit failed: {}", e));
-                    }
-                }
-            }
-            Err(e) => {
-                err_msg = Some(format!("prune transaction failed: {}", e));
-            }
+        if let Err(e) = self.try_prune(samples_days, windows_days, events_days) {
+            self.log_error(&format!("prune failed: {}", e));
         }
-        if let Some(msg) = err_msg {
-            self.log_error(&msg);
-        }
+        // Give the disk space of a grown write-ahead log back. A concurrent reader (CLI,
+        // dashboard) postpones this to the next prune: do not hold up sampling for it.
+        let _ = self.conn.busy_timeout(Duration::from_millis(200));
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
     }
+
+    fn try_prune(
+        &mut self,
+        samples_days: i64,
+        windows_days: i64,
+        events_days: i64,
+    ) -> rusqlite::Result<()> {
+        let cutoff = |days: i64| unix_now() - (days.max(1) as f64) * 86400.0;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM samples WHERE ts < ?1", [cutoff(samples_days)])?;
+        tx.execute("DELETE FROM windows WHERE ts < ?1", [cutoff(windows_days)])?;
+        tx.execute(
+            "DELETE FROM events WHERE ts_start < ?1 AND is_open = 0",
+            [cutoff(events_days)],
+        )?;
+        tx.commit()
+    }
+}
+
+fn insert_rows(
+    conn: &Connection,
+    table: &str,
+    cols: &[&str],
+    rows: &[Vec<Option<f64>>],
+) -> rusqlite::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "INSERT OR REPLACE INTO {} ({}) VALUES ({})",
+        table,
+        cols.join(", "),
+        vec!["?"; cols.len()].join(", ")
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    for row in rows {
+        stmt.execute(params_from_iter(row.iter()))?;
+    }
+    Ok(())
+}
+
+fn open_readonly_conn(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
 }
 
 fn detect_sample_columns(conn: &Connection) -> Vec<&'static str> {
@@ -715,7 +690,7 @@ pub fn db_summary(path: &Path) -> Value {
             "span_hours": 0.0
         });
     }
-    let Ok(conn) = Connection::open(path) else {
+    let Ok(conn) = open_readonly_conn(path) else {
         return json!({
             "exists": true,
             "samples": 0,
@@ -724,7 +699,6 @@ pub fn db_summary(path: &Path) -> Value {
             "span_hours": 0.0
         });
     };
-    let _ = conn.busy_timeout(Duration::from_secs(5));
     let ns: i64 = conn
         .query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))
         .unwrap_or(0);

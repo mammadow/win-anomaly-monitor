@@ -1,11 +1,15 @@
 [package]
 name = "resmon"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 authors = ["Elnur Mammadov"]
-description = "Lightweight Windows 11 resource & anomaly monitor with adaptive kNN detection, deep process/service attribution, HighQoS UI responsiveness probing, and AI-assisted forensic diagnostics."
+description = "Background monitor for Windows 11 that records resource anomalies, UI freezes, leaks and crashes, and names the process behind them."
 license = "MIT"
 repository = "https://github.com/mammadow/win-anomaly-monitor"
+readme = "README.md"
+keywords = ["windows", "monitoring", "anomaly-detection", "performance", "diagnostics"]
+categories = ["command-line-utilities"]
+publish = false
 build = "build.rs"
 default-run = "resmon"
 

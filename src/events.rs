@@ -112,6 +112,10 @@ pub trait EventSink {
     );
 
     fn point(&mut self, kind: &str, severity: &str, title: &str, ts: f64, details: Value) -> Event;
+
+    /// Show a notification for an event that was opened silently (subject to the usual
+    /// severity threshold, cooldown and pause).
+    fn notify(&mut self, ev: &Event);
 }
 
 /// Rate-limited Windows balloon/toast notifier via native Win32 `Shell_NotifyIconW` (`NIF_INFO`).
@@ -120,7 +124,8 @@ pub struct Notifier {
     pub min_rank: i32,
     pub cooldown_sec: f64,
     pub paused_until: f64,
-    last_sent: HashMap<String, f64>,
+    /// Per event kind: time and severity rank of the last notification.
+    last_sent: HashMap<String, (f64, i32)>,
 }
 
 impl Notifier {
@@ -134,6 +139,19 @@ impl Notifier {
         }
     }
 
+    /// Whether the cooldown allows another notification of this kind; if so, starts it anew.
+    /// Something worse than what was last shown always gets through.
+    fn is_due(&mut self, kind: &str, rank: i32, now: f64) -> bool {
+        let cooling = self
+            .last_sent
+            .get(kind)
+            .is_some_and(|&(last, shown)| now - last < self.cooldown_sec && rank <= shown);
+        if !cooling {
+            self.last_sent.insert(kind.to_string(), (now, rank));
+        }
+        !cooling
+    }
+
     pub fn send(&mut self, ev: &Event) {
         if !self.enabled || severity_rank(&ev.severity) < self.min_rank {
             return;
@@ -142,14 +160,11 @@ impl Notifier {
         if now < self.paused_until {
             return;
         }
-        if let Some(&last) = self.last_sent.get(&ev.kind) {
-            if now - last < self.cooldown_sec {
-                return;
-            }
+        if !self.is_due(&ev.kind, severity_rank(&ev.severity), now) {
+            return;
         }
-        self.last_sent.insert(ev.kind.clone(), now);
         let title = format!(
-            "Resource Monitor — {} ({})",
+            "Resource Monitor: {} ({})",
             ev.kind.replace('_', " "),
             ev.severity
         );
@@ -161,10 +176,16 @@ pub struct EventManager {
     pub jsonl_path: PathBuf,
     pub notifier: Notifier,
     pub open_events: HashMap<i64, Event>,
-    next_fallback_id: i64,
+    /// When each open event was last written to SQLite (`mono_now`).
+    last_saved: HashMap<i64, f64>,
+    next_unsaved_id: i64,
 }
 
 impl EventManager {
+    /// Open events change every second (duration, title); write them through at most this
+    /// often. Opening, escalating, reopening and closing always write at once.
+    pub const SAVE_EVERY_SEC: f64 = 5.0;
+
     pub fn new(cfg: &MonitorConfig) -> Self {
         Self {
             jsonl_path: cfg.events_jsonl_path(),
@@ -174,7 +195,43 @@ impl EventManager {
                 cfg.notification_cooldown_sec,
             ),
             open_events: HashMap::new(),
-            next_fallback_id: 1,
+            last_saved: HashMap::new(),
+            next_unsaved_id: -1,
+        }
+    }
+
+    /// Write `ev` to SQLite. An event whose insert failed (database locked or disk full) has a
+    /// negative id until a later save succeeds.
+    fn save(&mut self, storage: &mut Storage, ev: &mut Event) {
+        if ev.id <= 0 {
+            let id = storage.insert_event(
+                ev.ts_start,
+                ev.ts_end,
+                &ev.kind,
+                &ev.severity,
+                &ev.title,
+                &ev.details,
+            );
+            if id > 0 {
+                self.open_events.remove(&ev.id);
+                self.last_saved.remove(&ev.id);
+                ev.id = id;
+            }
+        }
+        if ev.id > 0 {
+            storage.update_event(
+                ev.id,
+                ev.ts_end,
+                ev.is_open,
+                &ev.severity,
+                &ev.title,
+                &ev.details,
+            );
+        }
+        if ev.is_open {
+            self.last_saved.insert(ev.id, mono_now());
+        } else {
+            self.last_saved.remove(&ev.id);
         }
     }
 
@@ -189,7 +246,11 @@ impl EventManager {
         details: Value,
         notify: bool,
     ) -> Event {
-        let id = storage.insert_event(ts, ts, kind, severity, title, &details);
+        let mut id = storage.insert_event(ts, ts, kind, severity, title, &details);
+        if id <= 0 {
+            id = self.next_unsaved_id;
+            self.next_unsaved_id -= 1;
+        }
         let ev = Event {
             id,
             kind: kind.to_string(),
@@ -201,6 +262,7 @@ impl EventManager {
             is_open: true,
         };
         self.open_events.insert(id, ev.clone());
+        self.last_saved.insert(id, mono_now());
         self.write_jsonl(&ev);
         if notify {
             self.notifier.send(&ev);
@@ -233,14 +295,13 @@ impl EventManager {
                 escalated = true;
             }
         }
-        storage.update_event(
-            ev.id,
-            ev.ts_end,
-            ev.is_open,
-            &ev.severity,
-            &ev.title,
-            &ev.details,
-        );
+        let due = self
+            .last_saved
+            .get(&ev.id)
+            .is_none_or(|&t| mono_now() - t >= Self::SAVE_EVERY_SEC);
+        if escalated || !ev.is_open || due {
+            self.save(storage, ev);
+        }
         if ev.is_open {
             self.open_events.insert(ev.id, ev.clone());
         }
@@ -259,14 +320,7 @@ impl EventManager {
             .unwrap_or(0)
             + 1;
         merge_details(&mut ev.details, json!({ "recurrences": rec }));
-        storage.update_event(
-            ev.id,
-            ev.ts_end,
-            ev.is_open,
-            &ev.severity,
-            &ev.title,
-            &ev.details,
-        );
+        self.save(storage, ev);
         self.open_events.insert(ev.id, ev.clone());
     }
 
@@ -296,23 +350,18 @@ impl EventManager {
     ) -> Event {
         let mut ev = self.open_with_storage(storage, kind, severity, title, ts, details, true);
         ev.is_open = false;
-        storage.update_event(
-            ev.id,
-            ev.ts_end,
-            false,
-            &ev.severity,
-            &ev.title,
-            &ev.details,
-        );
         self.open_events.remove(&ev.id);
+        self.save(storage, &mut ev);
         ev
     }
 
+    /// Events of the given kinds from the last `days`. Queried per kind, so frequent events of
+    /// other kinds cannot push rare ones past the row limit.
     pub fn recent(&self, storage: &Storage, kinds: &[&str], days: f64) -> Vec<EventRecord> {
         let since = crate::sampler::unix_now() - days * 86400.0;
-        let rows = storage.query_events(since, None, 500);
-        rows.into_iter()
-            .filter(|r| kinds.contains(&r.kind.as_str()))
+        kinds
+            .iter()
+            .flat_map(|k| storage.query_events(since, Some(k), 500))
             .collect()
     }
 
@@ -394,96 +443,26 @@ impl<'a> EventSink for LiveEventSink<'a> {
         self.events
             .point_with_storage(self.storage, kind, severity, title, ts, details)
     }
+
+    fn notify(&mut self, ev: &Event) {
+        self.events.notifier.send(ev);
+    }
 }
 
-impl EventSink for EventManager {
-    fn open(
-        &mut self,
-        kind: &str,
-        severity: &str,
-        title: &str,
-        ts: f64,
-        details: Value,
-        notify: bool,
-    ) -> Event {
-        let id = self.next_fallback_id;
-        self.next_fallback_id += 1;
-        let ev = Event {
-            id,
-            kind: kind.to_string(),
-            severity: severity.to_string(),
-            title: title.to_string(),
-            ts_start: ts,
-            ts_end: ts,
-            details,
-            is_open: true,
-        };
-        self.open_events.insert(id, ev.clone());
-        if notify {
-            self.notifier.send(&ev);
-        }
-        ev
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn update(
-        &mut self,
-        ev: &mut Event,
-        ts: f64,
-        title: Option<&str>,
-        severity: Option<&str>,
-        details: Option<Value>,
-        notify_on_escalate: bool,
-    ) {
-        ev.ts_end = ev.ts_end.max(ts);
-        if let Some(t) = title {
-            ev.title = t.to_string();
-        }
-        if let Some(d) = details {
-            merge_details(&mut ev.details, d);
-        }
-        if let Some(sev) = severity {
-            if severity_rank(sev) > severity_rank(&ev.severity) {
-                ev.severity = sev.to_string();
-                if notify_on_escalate {
-                    self.notifier.send(ev);
-                }
-            }
-        }
-        if ev.is_open {
-            self.open_events.insert(ev.id, ev.clone());
-        }
-    }
-
-    fn reopen(&mut self, ev: &mut Event, ts: f64) {
-        ev.is_open = true;
-        ev.ts_end = ev.ts_end.max(ts);
-        let rec = ev
-            .details
-            .get("recurrences")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            + 1;
-        merge_details(&mut ev.details, json!({ "recurrences": rec }));
-        self.open_events.insert(ev.id, ev.clone());
-    }
-
-    fn close(
-        &mut self,
-        ev: &mut Event,
-        ts: f64,
-        title: Option<&str>,
-        severity: Option<&str>,
-        details: Option<Value>,
-    ) {
-        self.update(ev, ts, title, severity, details, false);
-        ev.is_open = false;
-        self.open_events.remove(&ev.id);
-    }
-
-    fn point(&mut self, kind: &str, severity: &str, title: &str, ts: f64, details: Value) -> Event {
-        let mut ev = self.open(kind, severity, title, ts, details, true);
-        ev.is_open = false;
-        self.open_events.remove(&ev.id);
-        ev
+    #[test]
+    fn escalation_ignores_the_notification_cooldown() {
+        let mut n = Notifier::new(true, "warning", 600.0);
+        let (warning, critical) = (severity_rank("warning"), severity_rank("critical"));
+        assert!(n.is_due("memory_pressure", warning, 1000.0));
+        assert!(!n.is_due("memory_pressure", warning, 1100.0));
+        assert!(n.is_due("memory_pressure", critical, 1200.0));
+        assert!(!n.is_due("memory_pressure", critical, 1300.0));
+        assert!(!n.is_due("memory_pressure", warning, 1300.0));
+        assert!(n.is_due("ui_freeze", warning, 1300.0));
+        assert!(n.is_due("memory_pressure", warning, 1900.0));
     }
 }

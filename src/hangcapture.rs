@@ -1,4 +1,4 @@
-//! Forensic snapshot of a stalled UI thread, taken *while* it is frozen.
+//! Snapshot of a stalled UI thread, taken *while* it is frozen.
 //!
 //! When a probed window (the taskbar or the foreground app) stops answering `WM_NULL`,
 //! the responsiveness probe calls [`capture_thread`] on the window's owning thread. It
@@ -751,7 +751,7 @@ pub fn lock_census(exclude_pid: u32) -> Value {
     census_from(&a, &b, exclude_pid, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// One-line digest of a census, e.g. "also stuck: brave.exe ×3, claude.exe; busy in kernel:
+/// One-line digest of a census, e.g. "also stuck: brave.exe ×3, slack.exe; busy in kernel:
 /// csrss.exe tid 812 (140 ms)". `target_pid` is left out of the victim list.
 pub fn census_digest(census: &Value, target_pid: u32) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -1239,8 +1239,8 @@ pub fn is_win32k_call_frame(f: &Frame) -> bool {
             .is_none_or(|s| s.starts_with("NtUser") || s.starts_with("NtGdi"))
 }
 
-/// `true` if the thread is queued for a win32k `ERESOURCE` — in practice the window
-/// manager's global lock (the USER critical section) — rather than idling in its
+/// `true` if the thread is queued for a win32k `ERESOURCE` (in practice the window
+/// manager's global lock, the USER critical section) rather than idling in its
 /// message loop. An idle `GetMessage`/`MsgWaitForMultipleObjects` waits with
 /// `WrUserRequest`/`UserRequest`; `WrResource` inside the same call means another thread
 /// holds the lock, so every GUI thread that touches windows is stuck at the same moment.
@@ -1306,7 +1306,7 @@ pub fn summarize(
     let chain_desc = describe_chain(chain);
     let wait = sched.filter(|s| s.state == 5).map(|s| {
         let hint = wait_reason_hint(s.wait_reason)
-            .map(|h| format!(" — {}", h))
+            .map(|h| format!(": {}", h))
             .unwrap_or_default();
         format!("{}{}", wait_reason_name(s.wait_reason), hint)
     });
@@ -1355,7 +1355,7 @@ pub fn summarize(
         format!("thread {} (busy, not waiting)", r)
     } else if let Some(ref w) = wait {
         match &first_caller {
-            Some(fc) => format!("{} in {}", w.split(" — ").next().unwrap_or(w), fc),
+            Some(fc) => format!("{} in {}", w.split(": ").next().unwrap_or(w), fc),
             None => w.clone(),
         }
     } else {
@@ -1377,7 +1377,7 @@ pub fn summarize(
     }
     if win32k_lock {
         parts.push(
-            "kernel wait: WrResource inside a win32k call — queued for the window manager's \
+            "kernel wait: WrResource inside a win32k call, queued for the window manager's \
              global lock, which another thread is holding (every app that touches windows \
              stalls with it)"
                 .to_string(),
@@ -1494,7 +1494,7 @@ pub fn render_lines(cap: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let s = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     out.push(format!(
-        "{} pid {} tid {} — {}",
+        "{} pid {} tid {}: {}",
         s(cap, "process"),
         cap.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
         cap.get("tid").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1557,7 +1557,7 @@ pub fn render_lines(cap: &Value) -> Vec<String> {
     }
     if let Some(o) = cap.get("owner").filter(|v| !v.is_null()) {
         out.push(format!(
-            "  owner: {} pid {} tid {} — {}",
+            "  owner: {} pid {} tid {}: {}",
             s(o, "process"),
             o.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
             o.get("tid").and_then(|v| v.as_u64()).unwrap_or(0),

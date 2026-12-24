@@ -1,13 +1,13 @@
-//! Lightweight native Win32 System Tray Icon (`Shell_NotifyIconW`) for `resmon run --tray`.
+//! System tray icon and notifications (`Shell_NotifyIconW`) for `resmon run --tray`.
 
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use crate::sampler::mono_now;
-use crate::winapi::{BOOL, DWORD, HANDLE, HWND};
+use crate::winapi::{self, BOOL, DWORD, HANDLE, HWND};
 use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -49,6 +49,8 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const TPM_LEFTALIGN: u32 = 0x0000;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_NONOTIFY: u32 = 0x0080;
+
+const ICON_RETRY_SEC: f64 = 2.0;
 
 const CMD_OPEN_TOP: usize = 1001;
 const CMD_EXPLAIN_LATEST: usize = 1002;
@@ -111,6 +113,7 @@ struct NOTIFYICONDATAW {
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+    fn RegisterWindowMessageW(lpString: *const u16) -> u32;
     fn CreateWindowExW(
         dwExStyle: DWORD,
         lpClassName: *const u16,
@@ -216,7 +219,7 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn start(stop: Arc<AtomicBool>, initial_notify_enabled: bool) -> Self {
-        let tooltip = Arc::new(Mutex::new("resmon v4.0 — Initializing...".to_string()));
+        let tooltip = Arc::new(Mutex::new(format!("resmon {}: starting", crate::VERSION)));
         let pause_until = Arc::new(Mutex::new(0.0f64));
         let notify_enabled = Arc::new(AtomicBool::new(initial_notify_enabled));
         let notify_changed = Arc::new(AtomicBool::new(false));
@@ -292,13 +295,21 @@ struct TrayActionState {
 
 static TRAY_STATE: Mutex<Option<TrayActionState>> = Mutex::new(None);
 
+/// Id of the "TaskbarCreated" broadcast. Explorer sends it when it (re)starts, at which point
+/// every tray icon is gone and has to be added again.
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static ICON_LOST: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: usize,
     lparam: isize,
 ) -> isize {
-    if msg == WM_TRAYICON {
+    if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) {
+        ICON_LOST.store(true, Ordering::SeqCst);
+        return 0;
+    } else if msg == WM_TRAYICON {
         let event = (lparam as u32) & 0xFFFF;
         if event == WM_RBUTTONUP {
             show_context_menu(hwnd);
@@ -319,6 +330,8 @@ unsafe extern "system" fn tray_wnd_proc(
                     st.stop.store(true, Ordering::SeqCst);
                 }
             }
+            // The process is ended once this returns.
+            winapi::wait_for_shutdown(winapi::SHUTDOWN_WAIT);
         }
         return 0;
     } else if msg == WM_DESTROY {
@@ -477,7 +490,7 @@ fn clear_pending_balloons() {
     }
 }
 
-/// Deliver a Windows balloon/toast notification via `Shell_NotifyIconW(NIF_INFO)` with zero PowerShell spawn.
+/// Show a Windows notification through the tray icon, or a short-lived one without a tray.
 pub fn show_balloon_notification(title: &str, body: &str, severity: &str) {
     if TRAY_ACTIVE.load(Ordering::Relaxed) {
         if let Ok(mut q) = PENDING_BALLOONS.lock() {
@@ -491,7 +504,6 @@ pub fn show_balloon_notification(title: &str, body: &str, severity: &str) {
             }
         }
     }
-    // Headless daemon fallback: lightweight ephemeral Win32 notification icon (no powershell.exe)
     let t = title.to_string();
     let b = body.to_string();
     let s = severity.to_string();
@@ -537,7 +549,7 @@ pub fn show_balloon_notification(title: &str, body: &str, severity: &str) {
             nid.uID = 2;
             nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
             nid.hIcon = load_app_icon(true);
-            fill_wide(&mut nid.szTip, "resmon v4.0");
+            fill_wide(&mut nid.szTip, "resmon");
             apply_balloon_fields(&mut nid, &t, &b, &s);
             let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
             thread::sleep(std::time::Duration::from_secs(6));
@@ -593,6 +605,9 @@ fn tray_thread_main(
     }
 
     unsafe {
+        let created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(created.as_ptr()), Ordering::SeqCst);
+
         let cls_name: Vec<u16> = "ResmonTrayWndClass\0".encode_utf16().collect();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -635,8 +650,10 @@ fn tray_thread_main(
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = load_app_icon(true);
-        fill_wide(&mut nid.szTip, "resmon v4.0 — Running");
-        let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+        fill_wide(&mut nid.szTip, "resmon");
+        // At logon the taskbar may not exist yet: keep trying until the icon is in place.
+        let mut icon_added = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+        let mut next_add = mono_now() + ICON_RETRY_SEC;
         TRAY_ACTIVE.store(true, Ordering::SeqCst);
 
         let mut last_tip = String::new();
@@ -646,6 +663,23 @@ fn tray_thread_main(
             while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
+            }
+            if ICON_LOST.swap(false, Ordering::SeqCst) {
+                // The broadcast also follows a change of display scaling, where the icon still
+                // exists and adding it a second time would fail.
+                let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                icon_added = false;
+                next_add = 0.0;
+            }
+            if !icon_added {
+                if mono_now() >= next_add {
+                    icon_added = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+                    next_add = mono_now() + ICON_RETRY_SEC;
+                }
+                if !icon_added {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
             }
             if let Ok(mut q) = PENDING_BALLOONS.lock() {
                 if let Some(balloon) = q.pop_front() {
