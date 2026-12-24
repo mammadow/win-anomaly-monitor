@@ -67,5 +67,7 @@ What a scanner may notice:
 4. It sends WM_NULL with SendMessageTimeoutW to detect windows that do not respond, and reads the
    stack of a thread that hangs (PROCESS_VM_READ, dbghelp.dll from System32). It never writes to
    another process, suspends it or injects code.
-5. It starts no hidden shells and makes no network connections in the background.
+5. It starts no hidden shells. It uses the network only for updates, when the user asks for them
+   or has turned on automatic updates (off by default). It then downloads the new version from the
+   GitHub releases of this repository over HTTPS, checks its SHA-256 and replaces its own files.
 ```

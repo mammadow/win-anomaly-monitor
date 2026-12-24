@@ -1,6 +1,6 @@
 [package]
 name = "resmon"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2021"
 authors = ["Elnur Mammadov"]
 description = "Background monitor for Windows 11 that records resource anomalies, UI freezes, leaks and crashes, and names the process behind them."

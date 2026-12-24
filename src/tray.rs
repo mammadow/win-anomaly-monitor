@@ -3,6 +3,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use crate::sampler::mono_now;
+use crate::update;
 use crate::winapi::{self, BOOL, DWORD, HANDLE, HWND};
 use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
@@ -56,6 +57,15 @@ const CMD_OPEN_TOP: usize = 1001;
 const CMD_EXPLAIN_LATEST: usize = 1002;
 const CMD_PAUSE_1H: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_CHECK_UPDATE: usize = 1006;
+const CMD_AUTO_UPDATE: usize = 1007;
+
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+const MB_SETFOREGROUND: u32 = 0x0001_0000;
+const IDYES: i32 = 6;
 const CMD_TOGGLE_NOTIFY: usize = 1005;
 
 #[repr(C)]
@@ -163,6 +173,7 @@ extern "system" {
     fn DestroyMenu(hMenu: HANDLE) -> BOOL;
     fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
     fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -387,6 +398,26 @@ unsafe fn show_context_menu(hwnd: HWND) {
         add_item(CMD_PAUSE_1H, MF_STRING, "Pause Alerts (1 hour)");
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    if update::is_busy() {
+        add_item(
+            CMD_CHECK_UPDATE,
+            MF_STRING | MF_GRAYED,
+            "Checking for Updates...",
+        );
+    } else {
+        add_item(CMD_CHECK_UPDATE, MF_STRING, "Check for Updates...");
+    }
+    add_item(
+        CMD_AUTO_UPDATE,
+        MF_STRING
+            | if update::auto_enabled() {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        "Install Updates Automatically",
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add_item(CMD_EXIT, MF_STRING, "Stop Monitor");
 
     let mut pt = POINT { x: 0, y: 0 };
@@ -443,6 +474,18 @@ fn handle_menu_command(cmd: usize) {
                 }
             }
         }
+        CMD_CHECK_UPDATE => {
+            let stop = TRAY_STATE
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|st| Arc::clone(&st.stop)));
+            if let Some(stop) = stop {
+                let _ = thread::Builder::new()
+                    .name("update".to_string())
+                    .spawn(move || check_for_update(&stop));
+            }
+        }
+        CMD_AUTO_UPDATE => update::toggle_auto(),
         CMD_EXIT => {
             if let Ok(guard) = TRAY_STATE.lock() {
                 if let Some(ref st) = *guard {
@@ -451,6 +494,72 @@ fn handle_menu_command(cmd: usize) {
             }
         }
         _ => {}
+    }
+}
+
+fn message_box(text: &str, style: u32) -> i32 {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "resmon\0".encode_utf16().collect();
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            style | MB_SETFOREGROUND,
+        )
+    }
+}
+
+/// "Check for Updates..." in the tray menu: look, ask, install, restart.
+fn check_for_update(stop: &AtomicBool) {
+    let Some(_busy) = update::Busy::start() else {
+        return;
+    };
+    let release = match update::latest_release() {
+        Ok(r) => r,
+        Err(e) => {
+            message_box(
+                &format!("Could not check for updates: {}.", e),
+                MB_ICONERROR,
+            );
+            return;
+        }
+    };
+    if !release.is_newer() {
+        message_box(
+            &format!("resmon {} is up to date.", crate::VERSION),
+            MB_ICONINFORMATION,
+        );
+        return;
+    }
+    let question = format!(
+        "Version {} is available. You have {}.\n\n{}\n\nInstall it now? The monitor restarts and keeps its data and settings.",
+        release.version,
+        crate::VERSION,
+        release.summary
+    );
+    if message_box(&question, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    show_balloon_notification(
+        "resmon",
+        &format!(
+            "Downloading version {}. The monitor restarts when it is ready.",
+            release.version
+        ),
+        "info",
+    );
+    match update::program_dir().and_then(|dir| update::install(&release, &dir)) {
+        Ok(()) => update::request_restart(stop, true),
+        Err(e) => {
+            message_box(
+                &format!(
+                    "Version {} was not installed: {}.\n\nNothing was changed. You can also download it from {}",
+                    release.version, e, release.page
+                ),
+                MB_ICONERROR,
+            );
+        }
     }
 }
 

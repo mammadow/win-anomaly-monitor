@@ -80,10 +80,11 @@ jobs:
           $zipPath = Join-Path "dist" "$bundleName.zip"
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
 
-          Copy-Item -Path "target\release\resmon.exe", "target\release\resmonw.exe" -Destination "dist\" -Force
+          Copy-Item -Path "target\release\resmon.exe", "target\release\resmonw.exe", "config.example.toml" -Destination "dist\" -Force
 
           $distAbs = (Resolve-Path "dist").Path
-          $assetNames = @("$bundleName.zip", "resmon.exe", "resmonw.exe")
+          # `resmon update` downloads the single files and checks them against SHA256SUMS.txt.
+          $assetNames = @("$bundleName.zip", "resmon.exe", "resmonw.exe", "config.example.toml")
           $sumLines = foreach ($name in $assetNames) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $distAbs $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
@@ -102,6 +103,7 @@ jobs:
             "dist\resmon-$tag-windows-x86_64.zip",
             "dist\resmon.exe",
             "dist\resmonw.exe",
+            "dist\config.example.toml",
             "dist\SHA256SUMS.txt"
           )
 

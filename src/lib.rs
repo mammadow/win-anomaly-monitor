@@ -24,4 +24,5 @@ pub mod sampler;
 pub mod storage;
 pub mod tray;
 pub mod tui;
+pub mod update;
 pub mod winapi;

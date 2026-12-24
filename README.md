@@ -26,6 +26,12 @@ There are two programs:
   Windows, put a shortcut to it into the `shell:startup` folder.
 - `resmon.exe` is the command line for everything else.
 
+To update, choose "Check for Updates..." in the tray menu or run `resmon update`. The new version
+is downloaded, compared with its checksum and started in place of the old one; data and settings
+stay as they are. If it does not start, the previous version is put back. "Install Updates
+Automatically" in the same menu does this without asking and is off by default. Versions before
+4.3.0 have to be replaced by hand once.
+
 The binaries are not signed by a commercial publisher, so some antivirus products are
 suspicious of them. See [docs/AV-SUBMISSION.md](docs/AV-SUBMISSION.md).
 
@@ -51,6 +57,7 @@ resmon ask "why did it freeze?"
 | `diagnose [-H HOURS]` | Health summary with suggested actions |
 | `capture [--foreground]` | Show what the taskbar's (or the foreground window's) thread is waiting for right now |
 | `notify [on\|off\|toggle\|status]` | Turn notifications on or off |
+| `update [--check] [-y] [--auto on\|off]` | Install the latest version and restart the monitor. `--check` only looks, `--auto` turns automatic updates on or off |
 | `tune [-d DAYS]` | Show how many events other sensitivity settings would have produced |
 | `reset` | Delete the recorded history and the learned model |
 
@@ -100,11 +107,16 @@ Everything is stored on your PC, in the `data` folder:
 | `monitor.log` | Start, stop and errors of the monitor itself |
 
 Events contain process names, script names, the titles of windows that froze and, if Windows runs
-out of ports, the addresses most connections went to. The monitor itself never uses the network. Only `explain` and `ask` can, and only to reach a language model
-of your choice: with the default `ai_provider = "auto"` they use an [Ollama](https://ollama.com)
-server on the same PC if there is one, and the built-in analysis otherwise. A cloud API is only
-used if you set `ai_provider = "openai"` or point `ai_endpoint` to it. With `--offline` they
-never contact anything.
+out of ports, the addresses most connections went to.
+
+The monitor uses the network only to update itself: when you choose "Check for Updates...", or
+twice a day if you turned on automatic updates. It asks GitHub for the latest release and sends
+nothing but its own version number.
+
+`explain` and `ask` can use a language model of your choice: with the default `ai_provider =
+"auto"` they use an [Ollama](https://ollama.com) server on the same PC if there is one, and the
+built-in analysis otherwise. A cloud API is only used if you set `ai_provider = "openai"` or point
+`ai_endpoint` to it. With `--offline` they never contact anything.
 
 ## How it works
 
@@ -121,6 +133,9 @@ never contact anything.
   own history, and the model is retrained every 30 minutes on a background thread.
 - **Rules** (`rules.rs`, `freezes.rs`): fixed limits and trends for the events above, and the
   likely cause of a freeze.
+- **Updates** (`update.rs`): Windows lets a running program be renamed, so the new files are put
+  in place while the monitor runs. The old process saves, starts the new one and only ends once
+  that one records data.
 - **Explanations** (`diagnostics.rs`): rules that combine an event with the samples and events
   around it.
 

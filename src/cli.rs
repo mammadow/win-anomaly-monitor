@@ -12,6 +12,7 @@ use crate::replay::tune_grid;
 use crate::sampler::unix_now;
 use crate::storage::{db_summary, Storage};
 use crate::tui::run_top;
+use crate::update;
 use crate::winapi;
 use chrono::{Local, TimeZone};
 use clap::{Parser, Subcommand};
@@ -130,6 +131,18 @@ pub enum Commands {
         #[arg(default_value = "toggle")]
         action: String,
     },
+    /// Check for a new version, install it and restart the monitor
+    Update {
+        /// Only check, without installing anything
+        #[arg(long = "check", conflicts_with = "auto")]
+        check: bool,
+        /// Install without asking
+        #[arg(short = 'y', long = "yes", conflicts_with_all = ["check", "auto"])]
+        yes: bool,
+        /// Let the monitor look for new versions twice a day and install them by itself
+        #[arg(long = "auto", value_name = "on|off", value_parser = ["on", "off"])]
+        auto: Option<String>,
+    },
     /// Snapshot what a UI thread is waiting on right now: wait chain, kernel wait reason
     /// and call stack (default: explorer.exe's taskbar thread)
     Capture {
@@ -233,6 +246,10 @@ pub fn run_cli(args: CliArgs) -> i32 {
         },
         Commands::Reset { yes } => cmd_reset(&cfg, yes),
         Commands::Notify { action } => cmd_notify(&cfg, &action),
+        Commands::Update { check, yes, auto } => match auto {
+            Some(auto) => cmd_auto_update(&cfg, auto == "on"),
+            None => cmd_update(&cfg, check, yes),
+        },
         Commands::Capture {
             tid,
             pid,
@@ -290,11 +307,110 @@ pub fn cmd_run(cfg: MonitorConfig, tray: bool) -> i32 {
             return 1;
         }
     };
+    let state_path = mon.core.cfg.state_path();
     if let Err(e) = mon.run(tray) {
         append_err(&e);
         return 1;
     }
+    // Closes the database before another process opens it.
+    drop(mon);
+    match update::take_restart() {
+        Some(restart) => update::hand_over(&data_dir, &state_path, &restart),
+        None => 0,
+    }
+}
+
+fn cmd_auto_update(cfg: &MonitorConfig, enabled: bool) -> i32 {
+    if let Err(e) = Storage::new(&cfg.db_path()).and_then(|mut st| st.set_auto_update(enabled)) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    if enabled {
+        println!(
+            "Automatic updates: ON. The monitor asks GitHub twice a day and installs new versions."
+        );
+    } else {
+        println!("Automatic updates: OFF. The monitor does not use the network.");
+    }
     0
+}
+
+pub fn cmd_update(cfg: &MonitorConfig, check_only: bool, yes: bool) -> i32 {
+    let fail = |msg: String| -> i32 {
+        eprintln!("{}", msg);
+        1
+    };
+    let release = match update::latest_release() {
+        Ok(r) => r,
+        Err(e) => return fail(format!("Could not check for updates: {}.", e)),
+    };
+    if !release.is_newer() {
+        println!(
+            "resmon {} is up to date (latest release: {}).",
+            crate::VERSION,
+            release.version
+        );
+        return 0;
+    }
+    println!(
+        "Version {} is available. You have {}.",
+        release.version,
+        crate::VERSION
+    );
+    if !release.summary.is_empty() {
+        println!("\n{}\n", release.summary);
+    }
+    println!("{}", release.page);
+    if check_only {
+        return 0;
+    }
+    if !yes {
+        print!("\nInstall it now? [y/N] ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        let _ = io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Nothing was changed.");
+            return 0;
+        }
+    }
+
+    println!("Downloading and checking...");
+    let dir = match update::program_dir() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    if let Err(e) = update::install(&release, &dir) {
+        return fail(format!("Not installed: {}. Nothing was changed.", e));
+    }
+    println!("Installed {} in {}.", release.version, dir.display());
+
+    let Some(old_pid) = running_monitor(cfg) else {
+        println!("The monitor is not running. The new version is used from the next start on.");
+        return 0;
+    };
+    println!("Restarting the monitor...");
+    if let Err(e) = Storage::new(&cfg.db_path()).and_then(|mut st| st.request_restart()) {
+        return fail(format!("{}. Restart the monitor yourself.", e));
+    }
+    for _ in 0..240 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        match running_monitor(cfg) {
+            Some(pid) if pid != old_pid => {
+                println!("The monitor is running again (PID {}).", pid);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    fail("The monitor has not restarted. Stop it in the tray menu and start it again.".to_string())
+}
+
+/// PID of the monitor that uses this data folder, if there is one.
+fn running_monitor(cfg: &MonitorConfig) -> Option<u32> {
+    let state = read_state_file(&cfg.state_path())?;
+    let pid = u32::try_from(state["pid"].as_u64()?).ok()?;
+    (!state["stopped"].as_bool().unwrap_or(false) && winapi::pid_exists(pid)).then_some(pid)
 }
 
 pub fn cmd_status(cfg: &MonitorConfig) -> i32 {

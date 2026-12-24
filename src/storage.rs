@@ -17,6 +17,12 @@ pub const SCHEMA_VERSION: i32 = 3;
 const MAX_BUFFERED_ROWS: usize = 3600;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const META_NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
+/// Whether the monitor installs new versions by itself.
+pub const META_AUTO_UPDATE: &str = "auto_update";
+/// A new version that did not start; it is not installed automatically again.
+pub const META_FAILED_UPDATE: &str = "failed_update";
+/// Set by `resmon update` to have the running monitor restart from its replaced file.
+pub const META_RESTART_REQUESTED: &str = "restart_requested";
 
 pub const SAMPLE_COLUMNS: [&str; 28] = [
     "ts",
@@ -191,19 +197,37 @@ impl Storage {
             })
     }
 
-    pub fn get_notifications_enabled(&self) -> Option<bool> {
-        match self.get_meta(META_NOTIFICATIONS_ENABLED)?.trim() {
+    fn get_flag(&self, key: &str) -> Option<bool> {
+        match self.get_meta(key)?.trim() {
             "true" | "1" => Some(true),
             "false" | "0" => Some(false),
             _ => None,
         }
     }
 
+    pub fn get_notifications_enabled(&self) -> Option<bool> {
+        self.get_flag(META_NOTIFICATIONS_ENABLED)
+    }
+
     pub fn set_notifications_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        self.set_meta(
-            META_NOTIFICATIONS_ENABLED,
-            if enabled { "true" } else { "false" },
-        )
+        self.set_meta(META_NOTIFICATIONS_ENABLED, &enabled.to_string())
+    }
+
+    pub fn get_auto_update(&self) -> bool {
+        self.get_flag(META_AUTO_UPDATE).unwrap_or(false)
+    }
+
+    pub fn set_auto_update(&mut self, enabled: bool) -> Result<(), String> {
+        self.set_meta(META_AUTO_UPDATE, &enabled.to_string())
+    }
+
+    pub fn request_restart(&mut self) -> Result<(), String> {
+        self.set_meta(META_RESTART_REQUESTED, "true")
+    }
+
+    pub fn take_restart_request(&mut self) -> bool {
+        self.get_flag(META_RESTART_REQUESTED) == Some(true)
+            && self.set_meta(META_RESTART_REQUESTED, "false").is_ok()
     }
 
     fn migrate(&mut self) -> Result<(), String> {

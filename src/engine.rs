@@ -12,8 +12,9 @@ use crate::processes::ProcessTracker;
 use crate::responsiveness::ResponsivenessProbe;
 use crate::rules::{summarize_rates, MonitorContext, RuleEngine};
 use crate::sampler::{mono_now, unix_now, SystemSampler};
-use crate::storage::Storage;
-use crate::tray::TrayController;
+use crate::storage::{Storage, META_FAILED_UPDATE};
+use crate::tray::{self, TrayController};
+use crate::update::{self, Outcome, Version};
 use crate::winapi;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
@@ -230,6 +231,9 @@ pub struct Monitor {
     next_flush: f64,
     next_train: f64,
     next_prune: f64,
+    next_update_check: f64,
+    /// When to delete the files of the version before an update.
+    clean_up_at: f64,
     crash_tracker: CrashTracker,
     next_crash_check: f64,
     crash_log_error: Option<String>,
@@ -241,6 +245,14 @@ pub struct Monitor {
 impl Monitor {
     pub const FLUSH_EVERY_SEC: f64 = 10.0;
     pub const PRUNE_EVERY_SEC: f64 = 3600.0;
+    /// Look for a new version this long after the start, once the network is up, and then twice
+    /// a day. Only with automatic updates turned on.
+    pub const FIRST_UPDATE_CHECK_SEC: f64 = 300.0;
+    pub const UPDATE_CHECK_EVERY_SEC: f64 = 43_200.0;
+    /// Try again after this time if GitHub could not be reached.
+    pub const UPDATE_RETRY_SEC: f64 = 3600.0;
+    /// The previous version watches the new one start, and can take over again until then.
+    pub const CLEAN_UP_AFTER_SEC: f64 = 90.0;
     /// Re-read the System log for new crash records this often (a bugcheck's WER dump record
     /// can land minutes after boot).
     pub const CRASH_CHECK_EVERY_SEC: f64 = 600.0;
@@ -310,6 +322,8 @@ impl Monitor {
             next_flush: 0.0,
             next_train,
             next_prune: 0.0,
+            next_update_check: now + Self::FIRST_UPDATE_CHECK_SEC,
+            clean_up_at: now + Self::CLEAN_UP_AFTER_SEC,
             crash_tracker,
             next_crash_check: 0.0,
             crash_log_error: None,
@@ -350,6 +364,11 @@ impl Monitor {
                 self.core.events.notifier.enabled,
             ));
         }
+
+        update::set_auto(self.core.storage.get_auto_update());
+        // Left over if it was made while no monitor was running.
+        let _ = self.core.storage.take_restart_request();
+        self.report_update();
 
         // Crashes since the last run, before the first tick replaces the `state.json` the
         // crashed session left behind.
@@ -417,6 +436,19 @@ impl Monitor {
                 );
                 self.next_flush = 0.0;
             }
+        }
+        if update::take_auto_changed() {
+            let enabled = update::auto_enabled();
+            let _ = self.core.storage.set_auto_update(enabled);
+            logfile::append(
+                &self.core.cfg.data_dir,
+                "INFO",
+                &format!(
+                    "Automatic updates turned {} via tray",
+                    if enabled { "ON" } else { "OFF" }
+                ),
+            );
+            self.next_update_check = 0.0;
         }
 
         let s = self.core.sampler.sample();
@@ -527,6 +559,7 @@ impl Monitor {
                     );
                 }
             }
+            self.check_updates(now);
             self.write_state(&s, now);
             if let Some(ref tray) = self.tray {
                 let bat = get_metric(&s, "battery_pct");
@@ -579,6 +612,75 @@ impl Monitor {
         }
     }
 
+    /// Say how the update that started this process went.
+    fn report_update(&mut self) {
+        let Some(outcome) = Outcome::take() else {
+            return;
+        };
+        let (level, text, severity, notify) = match outcome {
+            Outcome::Updated { from, notify } => (
+                "INFO",
+                format!("Updated from {} to {}", from, crate::VERSION),
+                "info",
+                notify,
+            ),
+            Outcome::Failed { version, notify } => {
+                let _ = self.core.storage.set_meta(META_FAILED_UPDATE, &version);
+                (
+                    "ERROR",
+                    format!(
+                        "Version {} did not start. {} is running again.",
+                        version,
+                        crate::VERSION
+                    ),
+                    "warning",
+                    notify,
+                )
+            }
+        };
+        logfile::append(&self.core.cfg.data_dir, level, &text);
+        if notify {
+            tray::show_balloon_notification("resmon", &text, severity);
+        }
+    }
+
+    /// Follow `resmon update`, and look for new versions if the user wants that.
+    fn check_updates(&mut self, now: f64) {
+        let auto = self.core.storage.get_auto_update();
+        if auto && !update::auto_enabled() {
+            self.next_update_check = 0.0;
+        }
+        update::set_auto(auto);
+        if update::take_auto_failed() {
+            self.next_update_check = now + Self::UPDATE_RETRY_SEC;
+        }
+
+        if now >= self.clean_up_at {
+            self.clean_up_at = f64::INFINITY;
+            if let Ok(dir) = update::program_dir() {
+                update::clean_up(&dir);
+            }
+        }
+        let replaced = || update::program_dir().is_ok_and(|dir| update::was_replaced(&dir));
+        if self.core.storage.take_restart_request() && replaced() {
+            logfile::append(
+                &self.core.cfg.data_dir,
+                "INFO",
+                "Another version was installed, restarting",
+            );
+            update::request_restart(&self.stop, false);
+        } else if auto && now >= self.next_update_check {
+            self.next_update_check = now + Self::UPDATE_CHECK_EVERY_SEC;
+            let failed = self.core.storage.get_meta(META_FAILED_UPDATE);
+            update::update_in_background(
+                self.core.cfg.data_dir.clone(),
+                Arc::clone(&self.stop),
+                failed.as_deref().and_then(Version::parse),
+                self.core.events.notifier.enabled,
+            );
+        }
+    }
+
     /// All schedules and open episodes are in wall-clock time. After the clock is set back they
     /// would sit in the future, pausing sweeps, training and pruning until it caught up again.
     fn on_clock_set_back(&mut self, by_sec: f64, now: f64) {
@@ -599,6 +701,12 @@ impl Monitor {
         self.next_flush = 0.0;
         self.next_prune = now + Self::PRUNE_EVERY_SEC;
         self.next_crash_check = now + Self::CRASH_CHECK_EVERY_SEC;
+        self.next_update_check = self
+            .next_update_check
+            .min(now + Self::UPDATE_CHECK_EVERY_SEC);
+        if self.clean_up_at.is_finite() {
+            self.clean_up_at = now + Self::CLEAN_UP_AFTER_SEC;
+        }
         self.next_train = self
             .next_train
             .min(now + self.core.cfg.retrain_interval_min * 60.0);

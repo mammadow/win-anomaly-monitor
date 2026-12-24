@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.3.0 (unreleased)
+
+### Added
+
+- "Check for Updates..." in the tray menu and `resmon update`. A new version is downloaded from
+  the GitHub releases and compared with its checksum. The monitor then restarts with it and keeps
+  its data and settings. If the new version does not start, the previous one is put back.
+- "Install Updates Automatically" in the tray menu and `resmon update --auto on`: the monitor
+  looks for a new version twice a day. Off by default.
+
 ## 4.2.0 (2026-12-24)
 
 ### Added
