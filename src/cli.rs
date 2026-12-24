@@ -542,6 +542,10 @@ pub fn cmd_report(
                         for line in crate::hangcapture::render_lines(v) {
                             println!("        {}", line);
                         }
+                    } else if let Some(others) = v.as_array().filter(|_| k == "affected") {
+                        for other in others {
+                            print_affected(other);
+                        }
                     } else {
                         println!("      {}: {}", k, v);
                     }
@@ -550,6 +554,23 @@ pub fn cmd_report(
         }
     }
     0
+}
+
+/// Another window that froze in the same incident, with its captured stack.
+fn print_affected(other: &serde_json::Value) {
+    println!(
+        "      affected: {} {} pid {}: {} ({})",
+        other["source"].as_str().unwrap_or("?"),
+        other["process"].as_str().unwrap_or(""),
+        other["pid"].as_u64().unwrap_or(0),
+        fmt_duration(other["duration_sec"].as_f64().unwrap_or(0.0)),
+        other["cause"].as_str().unwrap_or("unknown cause")
+    );
+    if other["hang_capture"].is_object() {
+        for line in crate::hangcapture::render_lines(&other["hang_capture"]) {
+            println!("        {}", line);
+        }
+    }
 }
 
 pub fn cmd_explain(

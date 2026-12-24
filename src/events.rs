@@ -221,6 +221,7 @@ impl EventManager {
         if ev.id > 0 {
             storage.update_event(
                 ev.id,
+                ev.ts_start,
                 ev.ts_end,
                 ev.is_open,
                 &ev.severity,

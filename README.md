@@ -70,6 +70,7 @@ resmon ask "why did it freeze?"
 | `gpu_thermal` | High GPU temperature or thermal throttling |
 | `gpu_battery_drain` | The discrete GPU stays awake on battery without doing any work |
 | `upload_burst` | A long, fast upload |
+| `port_exhaustion` | Windows ran out of network ports, or is about to: every program fails to connect although the network works. Names the programs and connections that hold the ports |
 | `low_disk_space` | The system drive is running full |
 | `system_crash` | A blue screen or unexpected shutdown, read from the event log at the next start, with the bugcheck code and the last readings before the crash |
 

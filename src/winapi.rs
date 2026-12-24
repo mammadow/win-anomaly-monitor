@@ -423,116 +423,6 @@ extern "system" {
     fn FreeMibTable(Memory: *mut core::ffi::c_void);
 }
 
-#[link(name = "pdh")]
-extern "system" {
-    fn PdhOpenQueryW(szDataSource: *const u16, dwUserData: usize, phQuery: *mut HANDLE) -> DWORD;
-    fn PdhAddEnglishCounterW(
-        hQuery: HANDLE,
-        szFullCounterPath: *const u16,
-        dwUserData: usize,
-        phCounter: *mut HANDLE,
-    ) -> DWORD;
-    fn PdhCollectQueryData(hQuery: HANDLE) -> DWORD;
-    fn PdhGetFormattedCounterValue(
-        hCounter: HANDLE,
-        dwFormat: DWORD,
-        lpdwType: *mut DWORD,
-        pValue: *mut PDH_FMT_COUNTERVALUE,
-    ) -> DWORD;
-    fn PdhCloseQuery(hQuery: HANDLE) -> DWORD;
-}
-
-const PDH_FMT_DOUBLE: DWORD = 0x00000200;
-
-#[repr(C)]
-struct PDH_FMT_COUNTERVALUE {
-    CStatus: DWORD,
-    doubleValue: f64,
-}
-
-/// Physical Disk I/O rate sampler using Windows Performance Data Helper (PDH).
-pub struct PdhDiskSampler {
-    query: HANDLE,
-    read_counter: HANDLE,
-    write_counter: HANDLE,
-    primed: bool,
-}
-
-unsafe impl Send for PdhDiskSampler {}
-
-impl PdhDiskSampler {
-    pub fn new() -> Option<Self> {
-        unsafe {
-            let mut query: HANDLE = null_mut();
-            if PdhOpenQueryW(null(), 0, &mut query) != 0 || query.is_null() {
-                return None;
-            }
-            let read_path: Vec<u16> = "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec\0"
-                .encode_utf16()
-                .collect();
-            let write_path: Vec<u16> = "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec\0"
-                .encode_utf16()
-                .collect();
-            let mut read_counter: HANDLE = null_mut();
-            let mut write_counter: HANDLE = null_mut();
-            if PdhAddEnglishCounterW(query, read_path.as_ptr(), 0, &mut read_counter) != 0
-                || PdhAddEnglishCounterW(query, write_path.as_ptr(), 0, &mut write_counter) != 0
-            {
-                let _ = PdhCloseQuery(query);
-                return None;
-            }
-            let _ = PdhCollectQueryData(query);
-            Some(Self {
-                query,
-                read_counter,
-                write_counter,
-                primed: true,
-            })
-        }
-    }
-
-    pub fn sample_rates(&mut self) -> Option<(f64, f64)> {
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
-            if !self.primed {
-                self.primed = true;
-                return None;
-            }
-            let mut val_r: PDH_FMT_COUNTERVALUE = zeroed();
-            let mut val_w: PDH_FMT_COUNTERVALUE = zeroed();
-            let r_ok = PdhGetFormattedCounterValue(
-                self.read_counter,
-                PDH_FMT_DOUBLE,
-                null_mut(),
-                &mut val_r,
-            ) == 0;
-            let w_ok = PdhGetFormattedCounterValue(
-                self.write_counter,
-                PDH_FMT_DOUBLE,
-                null_mut(),
-                &mut val_w,
-            ) == 0;
-            if r_ok && w_ok {
-                Some((val_r.doubleValue.max(0.0), val_w.doubleValue.max(0.0)))
-            } else {
-                None
-            }
-        }
-    }
-}
-
-impl Drop for PdhDiskSampler {
-    fn drop(&mut self) {
-        if !self.query.is_null() {
-            unsafe {
-                let _ = PdhCloseQuery(self.query);
-            }
-        }
-    }
-}
-
 /// Raw process entry from `NtQuerySystemInformation(SystemProcessInformation)`.
 #[derive(Debug, Clone)]
 pub struct RawProc {
@@ -926,15 +816,8 @@ pub fn per_core_times() -> Option<Vec<CoreTickTimes>> {
     )
 }
 
-/// System-wide I/O transfer counters and hard page fault count from `SystemPerformanceInformation`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemPerfCounters {
-    pub io_read_bytes: u64,
-    pub io_write_bytes: u64,
-    pub hard_page_faults: u32,
-}
-
-pub fn system_perf_counters() -> Option<SystemPerfCounters> {
+/// System-wide count of page reads from disk (hard faults); wraps around.
+pub fn hard_fault_count() -> Option<u32> {
     unsafe {
         let mut info: SYSTEM_PERFORMANCE_INFORMATION_PREFIX = zeroed();
         let mut ret_len: ULONG = 0;
@@ -945,15 +828,7 @@ pub fn system_perf_counters() -> Option<SystemPerfCounters> {
             &mut ret_len,
         );
         // Either 0 (STATUS_SUCCESS) or STATUS_INFO_LENGTH_MISMATCH if prefix was filled
-        if status == 0 || ret_len >= 88 {
-            Some(SystemPerfCounters {
-                io_read_bytes: info.IoReadTransferCount.max(0) as u64,
-                io_write_bytes: info.IoWriteTransferCount.max(0) as u64,
-                hard_page_faults: info.PageReadIoCount,
-            })
-        } else {
-            None
-        }
+        (status == 0 || ret_len >= 88).then_some(info.PageReadIoCount)
     }
 }
 

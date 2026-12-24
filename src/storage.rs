@@ -17,7 +17,7 @@ const MAX_BUFFERED_ROWS: usize = 3600;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const META_NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
 
-pub const SAMPLE_COLUMNS: [&str; 27] = [
+pub const SAMPLE_COLUMNS: [&str; 28] = [
     "ts",
     "cpu_pct",
     "core_max_pct",
@@ -45,6 +45,7 @@ pub const SAMPLE_COLUMNS: [&str; 27] = [
     "gpu_clock_mhz",
     "gpu_throttle",
     "hard_faults_ps",
+    "disk_latency_ms",
 ];
 
 pub const WINDOW_COLUMNS: [&str; 21] = [
@@ -338,6 +339,7 @@ impl Storage {
     pub fn update_event(
         &mut self,
         event_id: i64,
+        ts_start: f64,
         ts_end: f64,
         is_open: bool,
         severity: &str,
@@ -346,8 +348,16 @@ impl Storage {
     ) {
         let det_str = serde_json::to_string(details).unwrap_or_else(|_| "{}".to_string());
         if let Err(e) = self.conn.execute(
-            "UPDATE events SET ts_end=?1, is_open=?2, severity=?3, title=?4, details=?5 WHERE id=?6",
-            rusqlite::params![ts_end, i32::from(is_open), severity, title, det_str, event_id],
+            "UPDATE events SET ts_start=?1, ts_end=?2, is_open=?3, severity=?4, title=?5, details=?6 WHERE id=?7",
+            rusqlite::params![
+                ts_start,
+                ts_end,
+                i32::from(is_open),
+                severity,
+                title,
+                det_str,
+                event_id
+            ],
         ) {
             self.log_error(&format!("update_event({}) failed: {}", event_id, e));
         }

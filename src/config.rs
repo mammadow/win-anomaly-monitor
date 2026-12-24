@@ -46,6 +46,7 @@ pub struct MonitorConfig {
     pub disk_free_crit_gb: f64,
     pub net_upload_floor_mbps: f64,
     pub net_upload_sustain_sec: f64,
+    pub ports_high_pct: f64,
 
     // UI & compositor responsiveness probe
     pub ui_probe_enabled: bool,
@@ -120,6 +121,7 @@ impl Default for MonitorConfig {
             disk_free_crit_gb: 5.0,
             net_upload_floor_mbps: 5.0,
             net_upload_sustain_sec: 120.0,
+            ports_high_pct: 70.0,
             ui_probe_enabled: true,
             ui_probe_interval_ms: 250,
             ui_ping_timeout_ms: 2000,
@@ -273,6 +275,10 @@ impl MonitorConfig {
         require(
             (0.0..=125.0).contains(&self.gpu_throttle_min_temp_c),
             "gpu_throttle_min_temp_c must be in [0, 125]",
+        );
+        require(
+            0.0 < self.ports_high_pct && self.ports_high_pct <= 100.0,
+            "ports_high_pct must be in (0, 100]",
         );
         require(
             self.disk_free_crit_gb < self.disk_free_warn_gb,

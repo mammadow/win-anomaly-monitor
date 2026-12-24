@@ -70,6 +70,10 @@
 # net_upload_floor_mbps = 5.0
 # net_upload_sustain_sec = 120.0
 
+# Share of the 16384 dynamic TCP or UDP ports in use. Without a free port, new connections
+# fail in every program.
+# ports_high_pct = 70.0
+
 # Share of total CPU time spent in driver interrupts (DPC/ISR).
 # dpc_storm_pct = 15.0
 

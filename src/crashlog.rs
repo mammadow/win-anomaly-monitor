@@ -58,6 +58,7 @@ const WER_EARLY_SEC: f64 = 120.0;
 const QUERY_MARGIN_SEC: f64 = 2.0 * WER_ATTACH_SEC;
 
 const EVT_QUERY_CHANNEL_PATH: DWORD = 0x1;
+const EVT_SUBSCRIBE_TO_FUTURE_EVENTS: DWORD = 1;
 const EVT_QUERY_FORWARD_DIRECTION: DWORD = 0x100;
 const EVT_RENDER_EVENT_XML: DWORD = 1;
 const EVT_NEXT_TIMEOUT_MS: DWORD = 5000;
@@ -90,12 +91,26 @@ extern "system" {
         BufferUsed: *mut DWORD,
         PropertyCount: *mut DWORD,
     ) -> BOOL;
+    fn EvtSubscribe(
+        Session: HANDLE,
+        SignalEvent: HANDLE,
+        ChannelPath: *const u16,
+        Query: *const u16,
+        Bookmark: HANDLE,
+        Context: *mut c_void,
+        Callback: *const c_void,
+        Flags: DWORD,
+    ) -> HANDLE;
     fn EvtClose(Object: HANDLE) -> BOOL;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLastError() -> DWORD;
+    fn CreateEventW(attrs: *mut c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
+    fn ResetEvent(h: HANDLE) -> BOOL;
+    fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
+    fn CloseHandle(h: HANDLE) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -685,8 +700,13 @@ pub fn query_system_log(since: f64) -> Result<Vec<LogEvent>, String> {
             GetLastError()
         }));
     }
-    let rs = EvtHandle(rs);
     let mut out = Vec::new();
+    read_events(&EvtHandle(rs), EVT_NEXT_TIMEOUT_MS, &mut out)?;
+    Ok(out)
+}
+
+/// Read what is left of a query result or subscription.
+fn read_events(rs: &EvtHandle, timeout_ms: DWORD, out: &mut Vec<LogEvent>) -> Result<(), String> {
     let mut buf: Vec<u16> = vec![0; 8192];
     loop {
         let mut handles: [HANDLE; 16] = [null_mut(); 16];
@@ -696,7 +716,7 @@ pub fn query_system_log(since: f64) -> Result<Vec<LogEvent>, String> {
                 rs.0,
                 handles.len() as DWORD,
                 handles.as_mut_ptr(),
-                EVT_NEXT_TIMEOUT_MS,
+                timeout_ms,
                 0,
                 &mut returned,
             )
@@ -715,7 +735,74 @@ pub fn query_system_log(since: f64) -> Result<Vec<LogEvent>, String> {
             }
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Collects the records written to an event log from now on, without searching the log.
+pub struct LogWatch {
+    subscription: EvtHandle,
+    /// Signalled by the event log service when there is something to read.
+    signal: HANDLE,
+    /// The signal is only used once everything before it was read.
+    caught_up: bool,
+}
+
+// Both handles may be used from any thread.
+unsafe impl Send for LogWatch {}
+
+impl LogWatch {
+    pub fn new(channel: &str, xpath: &str) -> Result<Self, String> {
+        let (path, query) = (wide(channel), wide(xpath));
+        unsafe {
+            let signal = CreateEventW(null_mut(), 1, 0, null_mut());
+            if signal.is_null() {
+                return Err(format!("CreateEvent failed: error {}", GetLastError()));
+            }
+            let subscription = EvtSubscribe(
+                null_mut(),
+                signal,
+                path.as_ptr(),
+                query.as_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                EVT_SUBSCRIBE_TO_FUTURE_EVENTS,
+            );
+            if subscription.is_null() {
+                let err = GetLastError();
+                CloseHandle(signal);
+                return Err(format!("EvtSubscribe({}) failed: error {}", channel, err));
+            }
+            Ok(Self {
+                subscription: EvtHandle(subscription),
+                signal,
+                caught_up: false,
+            })
+        }
+    }
+
+    /// Records written since the last call. Returns at once.
+    pub fn poll(&mut self) -> Vec<LogEvent> {
+        unsafe {
+            if self.caught_up && WaitForSingleObject(self.signal, 0) != 0 {
+                return Vec::new();
+            }
+            ResetEvent(self.signal);
+        }
+        let mut out = Vec::new();
+        self.caught_up = read_events(&self.subscription, 0, &mut out).is_ok();
+        out
+    }
+}
+
+impl Drop for LogWatch {
+    fn drop(&mut self) {
+        unsafe {
+            // The subscription refers to the event, so it goes first.
+            EvtClose(std::mem::replace(&mut self.subscription.0, null_mut()));
+            CloseHandle(self.signal);
+        }
+    }
 }
 
 // ── CPU identity (for 0x101 / 0x124) ────────────────────────────────────────

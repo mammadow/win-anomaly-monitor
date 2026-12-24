@@ -1,22 +1,25 @@
 //! The resource and anomaly detectors (`AnomalyEpisodes`, `MemoryPressure`,
-//! `GpuThermal`, `GpuAwakeOnBattery`, `LowDiskSpace`, `UploadBurst`, `UiFreeze`,
-//! `BackgroundCpu`, `Leaks`, `SystemCrash`) with episode recurrence coalescing and OLS leak
-//! trend fitting.
+//! `GpuThermal`, `GpuAwakeOnBattery`, `LowDiskSpace`, `UploadBurst`, `BackgroundCpu`, `Leaks`,
+//! `SystemCrash`) with episode recurrence coalescing and OLS leak trend fitting, and
+//! `RuleEngine`, which runs them. `UiFreeze` lives in [`crate::freezes`], `PortExhaustion` in
+//! [`crate::ports`].
+
+pub use crate::freezes::UiFreeze;
 
 use crate::config::MonitorConfig;
 use crate::crashlog::{
-    bugcheck_category, bugcheck_full_name, raptor_lake_microcode_outdated, Crash, PreCrashContext,
-    RAPTOR_LAKE_STABILITY_MICROCODE,
+    bugcheck_category, bugcheck_full_name, raptor_lake_microcode_outdated, Crash, LogEvent,
+    PreCrashContext, RAPTOR_LAKE_STABILITY_MICROCODE,
 };
 use crate::detector::AnomalyModel;
 use crate::events::{fmt_duration, Event, EventSink};
 use crate::features::{
     fmt_bytes, get_metric, get_metric_or, map_to_feature_array, nanmedian, MetricMap, NUM_FEATURES,
 };
+use crate::ports::{PortExhaustion, PortUsage};
 use crate::processes::{ProcKey, ProcStats};
 use crate::responsiveness::Freeze;
 use crate::storage::EventRecord;
-use crate::winapi;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -315,29 +318,29 @@ impl AnomalyEpisodes {
 // ── Sustained Rule State Helper (with 10-min Recurrence Coalescing) ───────
 
 #[derive(Default)]
-struct SustainedState {
-    since: Option<f64>,
-    open_ev: Option<Event>,
-    peak: f64,
-    last_closed: Option<Event>,
-    last_closed_peak: f64,
+pub(crate) struct SustainedState {
+    pub(crate) since: Option<f64>,
+    pub(crate) open_ev: Option<Event>,
+    pub(crate) peak: f64,
+    pub(crate) last_closed: Option<Event>,
+    pub(crate) last_closed_peak: f64,
 }
 
 impl SustainedState {
     const REPEAT_MERGE_SEC: f64 = 600.0;
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.since = None;
     }
 
-    fn will_reopen(&self, since: f64) -> bool {
+    pub(crate) fn will_reopen(&self, since: f64) -> bool {
         self.last_closed
             .as_ref()
             .map(|prev| since - prev.ts_end <= Self::REPEAT_MERGE_SEC)
             .unwrap_or(false)
     }
 
-    fn effective_start(&self, since: f64) -> f64 {
+    pub(crate) fn effective_start(&self, since: f64) -> f64 {
         if self.will_reopen(since) {
             self.last_closed
                 .as_ref()
@@ -349,7 +352,7 @@ impl SustainedState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_or_reopen(
+    pub(crate) fn open_or_reopen(
         &mut self,
         ctx: &mut impl MonitorContext,
         kind: &str,
@@ -374,7 +377,7 @@ impl SustainedState {
         self.open_ev = Some(ev);
     }
 
-    fn close_episode(
+    pub(crate) fn close_episode(
         &mut self,
         ctx: &mut impl MonitorContext,
         now: f64,
@@ -391,7 +394,7 @@ impl SustainedState {
         self.peak = 0.0;
     }
 
-    fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+    pub(crate) fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
         if let Some(mut ev) = self.open_ev.take() {
             let close_ts = ts.max(ev.ts_start);
             ctx.with_events(|es| es.close(&mut ev, close_ts, None, None, None));
@@ -963,657 +966,7 @@ impl UploadBurst {
     }
 }
 
-// ── 7. UiFreeze (Responsiveness stalls + Kernel DPC/ISR storms) ───────────
-
-pub struct UiFreeze {
-    recent_samples: VecDeque<MetricMap>,
-    open_ev: HashMap<(String, usize), Event>,
-    start_proc_cpu: HashMap<(String, usize), Option<f64>>,
-    dpc: DpcStorm,
-}
-
-impl Default for UiFreeze {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UiFreeze {
-    pub const SAMPLE_RING: usize = 30;
-
-    pub fn new() -> Self {
-        Self {
-            recent_samples: VecDeque::with_capacity(Self::SAMPLE_RING + 2),
-            open_ev: HashMap::new(),
-            start_proc_cpu: HashMap::new(),
-            dpc: DpcStorm::default(),
-        }
-    }
-
-    /// Suppress transient DPC/ISR interrupt bursts until `until_ts` (e.g. after S0ix resume).
-    pub fn set_resume_grace(&mut self, until_ts: f64) {
-        self.dpc.grace_until = self.dpc.grace_until.max(until_ts);
-        self.dpc.reset();
-    }
-
-    pub fn reset(&mut self) {
-        self.dpc.reset();
-    }
-
-    pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
-        for (_, mut ev) in self.open_ev.drain() {
-            let close_ts = ts.max(ev.ts_start);
-            ctx.with_events(|es| es.close(&mut ev, close_ts, None, None, None));
-        }
-        self.start_proc_cpu.clear();
-        self.dpc.close_open(ctx, ts);
-    }
-
-    pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
-        if self.recent_samples.len() >= Self::SAMPLE_RING {
-            self.recent_samples.pop_front();
-        }
-        self.recent_samples.push_back(s.clone());
-        self.dpc.on_sample(ctx, s, now);
-    }
-
-    pub fn on_freezes(
-        &mut self,
-        ctx: &mut impl MonitorContext,
-        completed: &[Freeze],
-        ongoing: &[Freeze],
-        now: f64,
-    ) {
-        let min_dur = ctx.cfg().ui_freeze_sustain_sec;
-        let mut live_keys = HashSet::new();
-
-        for f in ongoing {
-            let key = (f.source.clone(), f.hwnd);
-            live_keys.insert(key.clone());
-            self.start_proc_cpu
-                .entry(key.clone())
-                .or_insert_with(|| ctx.cpu_seconds(f.pid));
-            if self.worth_reporting(ctx, f, min_dur) {
-                let (sev, title, details) = self.describe(ctx, f);
-                if let Some(ev) = self.open_ev.get_mut(&key) {
-                    ctx.with_events(|es| {
-                        es.update(ev, f.ts_end, Some(&title), Some(&sev), Some(details), true)
-                    });
-                } else {
-                    let ev = ctx.with_events(|es| {
-                        es.open("ui_freeze", &sev, &title, f.ts_start, details, true)
-                    });
-                    self.open_ev.insert(key, ev);
-                }
-            }
-        }
-
-        for f in completed {
-            let key = (f.source.clone(), f.hwnd);
-            if let Some(mut ev) = self.open_ev.remove(&key) {
-                let (sev, title, details) = self.describe(ctx, f);
-                ctx.with_events(|es| {
-                    es.close(&mut ev, f.ts_end, Some(&title), Some(&sev), Some(details))
-                });
-            } else if self.worth_reporting(ctx, f, min_dur) {
-                let (sev, title, details) = self.describe(ctx, f);
-                let mut ev = ctx.with_events(|es| {
-                    es.open("ui_freeze", &sev, &title, f.ts_start, details, true)
-                });
-                ctx.with_events(|es| es.close(&mut ev, f.ts_end, None, None, None));
-            }
-            self.start_proc_cpu.remove(&key);
-        }
-
-        let stale_keys: Vec<(String, usize)> = self
-            .open_ev
-            .keys()
-            .filter(|k| !live_keys.contains(*k))
-            .cloned()
-            .collect();
-        for key in stale_keys {
-            if let Some(mut ev) = self.open_ev.remove(&key) {
-                ctx.with_events(|es| es.close(&mut ev, now, None, None, None));
-            }
-            self.start_proc_cpu.remove(&key);
-        }
-    }
-
-    fn worth_reporting(&self, ctx: &impl MonitorContext, f: &Freeze, min_dur: f64) -> bool {
-        if !f.process.is_empty() && is_ignored(ctx.cfg(), &f.process) {
-            return false;
-        }
-        f.timed_out || f.hung || f.duration() >= min_dur
-    }
-
-    fn describe(&self, ctx: &impl MonitorContext, f: &Freeze) -> (String, String, Value) {
-        let dur = f.duration();
-        let sev = if dur >= ctx.cfg().ui_severe_freeze_sec
-            || f.source == "taskbar"
-            || f.source == "scheduler"
-        {
-            "critical"
-        } else {
-            "warning"
-        };
-        let (mut cause_code, mut cause_text, metrics) = self.classify_cause(ctx, f);
-        let win32k_lock = f
-            .capture
-            .as_ref()
-            .and_then(|c| c.get("win32k_lock"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if win32k_lock
-            && matches!(
-                cause_code.as_str(),
-                "ui_thread_blocked_wait" | "ui_thread_blocked" | "unclassified"
-            )
-        {
-            // The app itself was fine: it was queued behind whoever held win32k's lock.
-            let census = f
-                .capture
-                .as_ref()
-                .and_then(|c| c.get("lock_census"))
-                .and_then(|c| crate::hangcapture::census_digest(c, f.pid))
-                .map(|d| format!(" ({})", d))
-                .unwrap_or_default();
-            cause_code = "win32k_lock".to_string();
-            cause_text = format!(
-                "window-manager (win32k) lock held by another thread, a system-wide stall rather than {}'s own code{}",
-                if f.process.is_empty() { "the app" } else { f.process.as_str() },
-                census
-            );
-        } else if let Some(head) = f
-            .capture
-            .as_ref()
-            .and_then(|c| c.get("headline"))
-            .and_then(|h| h.as_str())
-            .filter(|h| !h.is_empty())
-        {
-            cause_text = format!("{}; captured: {}", cause_text, head);
-        }
-
-        let who = match f.source.as_str() {
-            "taskbar" => "Windows shell (explorer.exe taskbar)".to_string(),
-            "compositor" => "Desktop compositor (dwm.exe)".to_string(),
-            "scheduler" => "System scheduler (OS-wide stall)".to_string(),
-            _ => {
-                let mut w = if f.process.is_empty() {
-                    format!("PID {}", f.pid)
-                } else {
-                    f.process.clone()
-                };
-                if !f.title.is_empty() {
-                    let short: String = f.title.chars().take(40).collect();
-                    w = format!("{} ({:?})", w, short);
-                }
-                w
-            }
-        };
-
-        let mut flags = Vec::new();
-        if f.hung {
-            flags.push("marked Not Responding");
-        }
-        if f.timed_out {
-            flags.push("ping timed out");
-        }
-        let flag_str = if flags.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", flags.join(", "))
-        };
-        let title = format!(
-            "UI freeze ({}): {} stalled (peak {:.0} ms){}; likely cause: {}",
-            fmt_duration(dur),
-            who,
-            f.max_latency_ms,
-            flag_str,
-            cause_text
-        );
-        let mut details = json!({
-            "source": f.source,
-            "process": f.process,
-            "pid": f.pid,
-            "tid": f.tid,
-            "window_title": f.title,
-            "duration_sec": (dur * 100.0).round() / 100.0,
-            "max_latency_ms": (f.max_latency_ms * 10.0).round() / 10.0,
-            "pings": f.pings,
-            "timed_out": f.timed_out,
-            "hung": f.hung,
-            "cause": cause_code,
-            "cause_explanation": cause_text,
-            "concurrent": metrics,
-        });
-        if let Some(cap) = &f.capture {
-            details["hang_capture"] = cap.clone();
-        }
-        (sev.to_string(), title, details)
-    }
-
-    fn classify_cause(&self, ctx: &impl MonitorContext, f: &Freeze) -> (String, String, Value) {
-        let mut window: Vec<&MetricMap> = self
-            .recent_samples
-            .iter()
-            .filter(|s| {
-                let ts = get_metric_or(s, "ts", 0.0);
-                ts >= f.ts_start - 2.0 && ts <= f.ts_end + 2.0
-            })
-            .collect();
-        if window.is_empty() {
-            window = self.recent_samples.iter().rev().take(5).collect();
-        }
-        let peak = |col: &str| -> f64 {
-            window
-                .iter()
-                .map(|s| get_metric(s, col))
-                .filter(|v| v.is_finite())
-                .fold(0.0f64, f64::max)
-        };
-
-        let dpc = peak("dpc_pct");
-        let isr = peak("isr_pct");
-        let dpc_core = peak("dpc_max_core_pct");
-        let cpu = peak("cpu_pct");
-        let core_max = peak("core_max_pct");
-        let ram = peak("ram_pct");
-        let commit = peak("commit_pct");
-        let disk_r = peak("disk_read_bps");
-        let disk_w = peak("disk_write_bps");
-        let hf = peak("hard_faults_ps");
-        let gpu = peak("gpu_util_pct");
-
-        let act = ctx.activity(f.ts_start - 5.0);
-
-        let key = (f.source.clone(), f.hwnd);
-        let c0 = self.start_proc_cpu.get(&key).copied().flatten();
-        let c1 = ctx.cpu_seconds(f.pid);
-        let proc_cores = match (c0, c1) {
-            (Some(a), Some(b)) if b >= a => Some((b - a) / f.duration().max(0.25)),
-            _ => None,
-        };
-
-        let snap = json!({
-            "cpu_pct": (cpu * 10.0).round() / 10.0,
-            "core_max_pct": (core_max * 10.0).round() / 10.0,
-            "dpc_pct": (dpc * 10.0).round() / 10.0,
-            "isr_pct": (isr * 10.0).round() / 10.0,
-            "dpc_max_core_pct": (dpc_core * 10.0).round() / 10.0,
-            "ram_pct": (ram * 10.0).round() / 10.0,
-            "commit_pct": (commit * 10.0).round() / 10.0,
-            "disk_read_mb_s": (disk_r / 1_048_576.0 * 10.0).round() / 10.0,
-            "disk_write_mb_s": (disk_w / 1_048_576.0 * 10.0).round() / 10.0,
-            "hard_faults_ps": (hf * 10.0).round() / 10.0,
-            "gpu_util_pct": (gpu * 10.0).round() / 10.0,
-            "stalled_proc_cores": proc_cores.map(|c| (c * 100.0).round() / 100.0),
-            "activity": act,
-        });
-
-        // Plugging/unplugging the charger makes Windows switch power plans, broadcast to
-        // every window and possibly change the panel refresh rate, all under the window
-        // manager's lock. Look a little further back: that work lags the switch by seconds.
-        let ac_states: Vec<bool> = self
-            .recent_samples
-            .iter()
-            .filter(|s| {
-                let ts = get_metric_or(s, "ts", 0.0);
-                ts >= f.ts_start - 5.0 && ts <= f.ts_end + 1.0
-            })
-            .map(|s| get_metric(s, "on_ac"))
-            .filter(|v| v.is_finite())
-            .map(|v| v >= 0.5)
-            .collect();
-        let power_flips = ac_states.windows(2).filter(|w| w[0] != w[1]).count();
-
-        let mut reasons: Vec<(String, String)> = Vec::new();
-        if power_flips > 0 {
-            reasons.push((
-                "power_source_change".to_string(),
-                format!(
-                    "power source switched between AC and battery {} at that moment (power-plan / display refresh change){}",
-                    if power_flips == 1 {
-                        "once".to_string()
-                    } else {
-                        format!("{} times", power_flips)
-                    },
-                    if power_flips >= 3 {
-                        ", the charger connection is flickering"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
-        }
-        if dpc + isr >= ctx.cfg().dpc_storm_pct || dpc_core >= DpcStorm::CORE_PCT {
-            reasons.push((
-                "dpc_storm".to_string(),
-                format!(
-                    "kernel driver DPC/ISR storm ({:.0}% CPU, busiest core {:.0}%)",
-                    dpc + isr,
-                    dpc_core
-                ),
-            ));
-        }
-        if f.source == "scheduler" {
-            reasons.push((
-                "scheduler_starvation".to_string(),
-                format!(
-                    "high-priority probe thread delayed {:.0} ms by kernel/driver activity",
-                    f.max_latency_ms
-                ),
-            ));
-        }
-        let mem_pressure_paging = ram >= ctx.cfg().ram_high_pct
-            || commit >= ctx.cfg().commit_high_pct
-            || ((ram >= 75.0 || commit >= 75.0) && hf >= 150.0);
-        if mem_pressure_paging {
-            let hogs = act
-                .get("top_memory")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .take(2)
-                        .filter_map(|p| p.get("name").and_then(|v| v.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let extra = if hogs.is_empty() {
-                String::new()
-            } else {
-                format!("; top RAM: {}", hogs)
-            };
-            let hf_note = if hf >= 50.0 {
-                format!(", {:.0} hard page faults/s", hf)
-            } else {
-                String::new()
-            };
-            reasons.push((
-                "memory_paging".to_string(),
-                format!(
-                    "memory pressure / pagefile thrashing (RAM {:.0}%, commit {:.0}%{}{})",
-                    ram, commit, hf_note, extra
-                ),
-            ));
-        }
-        if disk_r + disk_w >= 50.0 * 1_048_576.0 {
-            let io_hog = act
-                .get("top_io")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .map(|n| format!(" by {}", n))
-                .unwrap_or_default();
-            reasons.push((
-                "disk_io_stall".to_string(),
-                format!(
-                    "heavy disk I/O ({} R / {} W{})",
-                    fmt_bytes(disk_r, true),
-                    fmt_bytes(disk_w, true),
-                    io_hog
-                ),
-            ));
-        }
-        if f.source == "compositor" || gpu >= 95.0 {
-            reasons.push((
-                "gpu_compositor_stall".to_string(),
-                format!("GPU / DWM composition stall (GPU load {:.0}%)", gpu),
-            ));
-        }
-        if cpu >= 85.0 {
-            let cpu_hog = act
-                .get("top_cpu")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .map(|c| {
-                    format!(
-                        ", top: {} ({:.1} cores)",
-                        c.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                        c.get("cores").and_then(|v| v.as_f64()).unwrap_or(0.0)
-                    )
-                })
-                .unwrap_or_default();
-            reasons.push((
-                "cpu_saturation".to_string(),
-                format!("system-wide CPU saturation ({:.0}%{})", cpu, cpu_hog),
-            ));
-        }
-
-        if reasons.is_empty() && (f.source == "foreground" || f.source == "taskbar") {
-            let who = if f.process.is_empty() {
-                "UI thread"
-            } else {
-                f.process.as_str()
-            };
-            if let Some(pc) = proc_cores {
-                if pc >= 0.7 {
-                    reasons.push((
-                        "ui_thread_cpu_spin".to_string(),
-                        format!(
-                            "{} burning CPU on its UI thread ({:.2} cores used during stall, single core {:.0}%)",
-                            who, pc, core_max
-                        ),
-                    ));
-                } else if pc < 0.05 {
-                    reasons.push((
-                        "ui_thread_blocked_wait".to_string(),
-                        format!(
-                            "{} UI thread sleeping on a lock, synchronous file/registry call, or network request (0 CPU used during stall)",
-                            who
-                        ),
-                    ));
-                }
-            }
-            if reasons.is_empty() {
-                if core_max >= 90.0 {
-                    reasons.push((
-                        "ui_thread_cpu_spin".to_string(),
-                        format!(
-                            "{} main thread pegging one CPU core ({:.0}% on busiest core, system CPU {:.0}%)",
-                            who, core_max, cpu
-                        ),
-                    ));
-                } else {
-                    reasons.push((
-                        "ui_thread_blocked".to_string(),
-                        format!(
-                            "{} main thread blocked (system CPU {:.0}%, RAM {:.0}%, disk I/O low)",
-                            who, cpu, ram
-                        ),
-                    ));
-                }
-            }
-        }
-
-        if reasons.is_empty() {
-            return (
-                "unclassified".to_string(),
-                "transient stall".to_string(),
-                snap,
-            );
-        }
-        let code = reasons[0].0.clone();
-        let text = reasons
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect::<Vec<_>>()
-            .join("; plus ");
-        (code, text, snap)
-    }
-}
-
-/// Peaks of one DPC/ISR episode, kept so that a recurrence merged into it carries them on.
-#[derive(Default, Clone, Copy)]
-struct DpcPeaks {
-    /// Busiest single core in DPCs/ISRs, percent of that core.
-    core_pct: f64,
-    /// Longest uninterrupted burst.
-    burst_sec: f64,
-    disk_bps: f64,
-    net_bps: f64,
-}
-
-/// Sustained time in driver interrupts: either across the whole CPU (`dpc_storm_pct`) or on one
-/// core, which is what stalls the threads scheduled there.
-#[derive(Default)]
-struct DpcStorm {
-    /// `state.peak` is the peak share of total CPU time.
-    state: SustainedState,
-    peaks: DpcPeaks,
-    last_closed_peaks: DpcPeaks,
-    drivers: Vec<String>,
-    grace_until: f64,
-}
-
-impl DpcStorm {
-    const MIN_SEC: f64 = 3.0;
-    /// One core spending this share of its time in DPCs/ISRs counts as a storm.
-    const CORE_PCT: f64 = 50.0;
-    /// Below this a single busy core still has room for normal threads: recorded as "info".
-    const CORE_WARN_PCT: f64 = 75.0;
-    const CORE_CRIT_PCT: f64 = 90.0;
-    const TOTAL_CRIT_PCT: f64 = 35.0;
-    const CRIT_BURST_SEC: f64 = 15.0;
-
-    fn reset(&mut self) {
-        self.state.reset();
-        self.state.peak = 0.0;
-        self.peaks = DpcPeaks::default();
-    }
-
-    fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
-        if self.state.open_ev.is_some() {
-            self.last_closed_peaks = self.peaks;
-        }
-        self.state.close_open(ctx, ts);
-        self.peaks = DpcPeaks::default();
-    }
-
-    fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
-        if now < self.grace_until {
-            self.reset();
-            return;
-        }
-        let total = get_metric_or(s, "dpc_pct", 0.0) + get_metric_or(s, "isr_pct", 0.0);
-        let core = get_metric_or(s, "dpc_max_core_pct", 0.0);
-        let storm_thr = ctx.cfg().dpc_storm_pct;
-        let active = total >= storm_thr || core >= Self::CORE_PCT;
-        let clear = total < storm_thr * 0.5 && core < Self::CORE_PCT * 0.5;
-
-        if active {
-            let since = *self.state.since.get_or_insert(now);
-            let burst = now - since;
-            let disk =
-                get_metric_or(s, "disk_read_bps", 0.0) + get_metric_or(s, "disk_write_bps", 0.0);
-            let net = get_metric_or(s, "net_recv_bps", 0.0) + get_metric_or(s, "net_sent_bps", 0.0);
-            self.state.peak = self.state.peak.max(total);
-            self.raise_peaks(DpcPeaks {
-                core_pct: core,
-                burst_sec: burst,
-                disk_bps: disk,
-                net_bps: net,
-            });
-
-            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(storm_thr, s, start, now);
-                if let Some(ref mut ev) = self.state.open_ev {
-                    ctx.with_events(|es| {
-                        es.update(ev, now, Some(&title), Some(sev), Some(details), true)
-                    });
-                }
-            } else if burst >= Self::MIN_SEC {
-                if self.state.will_reopen(since) {
-                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
-                    self.raise_peaks(self.last_closed_peaks);
-                } else {
-                    self.drivers = winapi::loaded_third_party_drivers()
-                        .into_iter()
-                        .take(8)
-                        .collect();
-                }
-                let start = self.state.effective_start(since);
-                let (sev, title, details) = self.describe(storm_thr, s, start, now);
-                self.state
-                    .open_or_reopen(ctx, "dpc_storm", sev, &title, since, now, details);
-            }
-        } else if clear {
-            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(storm_thr, s, start, now);
-                self.last_closed_peaks = self.peaks;
-                self.state.close_episode(ctx, now, &title, sev, details);
-            }
-            self.reset();
-        }
-    }
-
-    fn raise_peaks(&mut self, p: DpcPeaks) {
-        self.peaks.core_pct = self.peaks.core_pct.max(p.core_pct);
-        self.peaks.burst_sec = self.peaks.burst_sec.max(p.burst_sec);
-        self.peaks.disk_bps = self.peaks.disk_bps.max(p.disk_bps);
-        self.peaks.net_bps = self.peaks.net_bps.max(p.net_bps);
-    }
-
-    fn severity(&self, storm_thr: f64) -> &'static str {
-        let p = &self.peaks;
-        let total = self.state.peak;
-        let long = p.burst_sec >= Self::CRIT_BURST_SEC;
-        if total >= Self::TOTAL_CRIT_PCT
-            || (long && (total >= storm_thr || p.core_pct >= Self::CORE_CRIT_PCT))
-        {
-            "critical"
-        } else if total >= storm_thr || p.core_pct >= Self::CORE_WARN_PCT {
-            "warning"
-        } else {
-            "info"
-        }
-    }
-
-    fn describe(
-        &self,
-        storm_thr: f64,
-        s: &MetricMap,
-        ts_start: f64,
-        ts_end: f64,
-    ) -> (&'static str, String, Value) {
-        let p = &self.peaks;
-        let mut load = Vec::new();
-        if p.disk_bps >= 50.0 * 1_048_576.0 {
-            load.push(format!("disk I/O up to {}", fmt_bytes(p.disk_bps, true)));
-        }
-        if p.net_bps >= 10.0 * 1_048_576.0 {
-            load.push(format!("network up to {}", fmt_bytes(p.net_bps, true)));
-        }
-        let during = if load.is_empty() {
-            String::new()
-        } else {
-            format!(", during {}", load.join(" and "))
-        };
-        let round1 = |v: f64| (v * 10.0).round() / 10.0;
-        let title = format!(
-            "Kernel DPC/ISR load ({}): busiest core peaked at {:.0}% in driver interrupts, {:.0}% of total CPU{}",
-            fmt_duration(ts_end - ts_start),
-            p.core_pct,
-            self.state.peak,
-            during
-        );
-        let details = json!({
-            "dpc_pct": round1(get_metric_or(s, "dpc_pct", 0.0)),
-            "isr_pct": round1(get_metric_or(s, "isr_pct", 0.0)),
-            "peak_pct": round1(self.state.peak),
-            "dpc_max_core_pct": round1(p.core_pct),
-            "longest_burst_sec": round1(p.burst_sec),
-            "peak_disk_mb_s": round1(p.disk_bps / 1_048_576.0),
-            "peak_net_mb_s": round1(p.net_bps / 1_048_576.0),
-            "loaded_third_party_drivers": self.drivers,
-            "note": "Time in DPCs/ISRs belongs to a kernel driver (network, storage, GPU, audio). It delays threads on the affected core even when the CPU is otherwise idle.",
-        });
-        (self.severity(storm_thr), title, details)
-    }
-}
-
-// ── 8. BackgroundCpu ──────────────────────────────────────────────────────
+// ── 7. BackgroundCpu ──────────────────────────────────────────────────────
 
 pub struct BackgroundCpu {
     hist: HashMap<ProcKey, VecDeque<(f64, f64, bool)>>,
@@ -1807,7 +1160,7 @@ impl BackgroundCpu {
     }
 }
 
-// ── 9. Leaks (Memory & Handle OLS Linear Regression) ──────────────────────
+// ── 8. Leaks (Memory & Handle OLS Linear Regression) ──────────────────────
 
 const NOT_MEMORY_LEAKS: [&str; 6] = [
     "memory compression",
@@ -2119,7 +1472,7 @@ impl Leaks {
     }
 }
 
-// ── 10. SystemCrash (bugchecks & unexpected shutdowns from the System event log) ──
+// ── 9. SystemCrash (bugchecks & unexpected shutdowns from the System event log) ──
 
 fn fmt_local_ts(ts: f64) -> String {
     Local
@@ -2540,6 +1893,7 @@ pub struct RuleEngine {
     pub gpu_battery: GpuAwakeOnBattery,
     pub low_disk: LowDiskSpace,
     pub upload_burst: UploadBurst,
+    pub ports: PortExhaustion,
     pub ui_freeze: UiFreeze,
     pub bg_cpu: BackgroundCpu,
     pub leaks: Leaks,
@@ -2555,6 +1909,7 @@ impl RuleEngine {
             gpu_battery: GpuAwakeOnBattery::default(),
             low_disk: LowDiskSpace::new(),
             upload_burst: UploadBurst::default(),
+            ports: PortExhaustion::default(),
             ui_freeze: UiFreeze::new(),
             bg_cpu: BackgroundCpu::new(),
             leaks: Leaks::new(recent_leak_events),
@@ -2568,6 +1923,7 @@ impl RuleEngine {
         self.gpu_thermal.reset();
         self.gpu_battery.reset();
         self.upload_burst.reset();
+        self.ports.reset();
         self.ui_freeze.reset();
     }
 
@@ -2581,6 +1937,7 @@ impl RuleEngine {
         self.gpu_thermal.close_open(ctx, ts);
         self.gpu_battery.close_open(ctx, ts);
         self.upload_burst.close_open(ctx, ts);
+        self.ports.close_open(ctx, ts);
         self.ui_freeze.close_open(ctx, ts);
         self.bg_cpu.close_open(ctx, ts);
     }
@@ -2607,6 +1964,16 @@ impl RuleEngine {
     pub fn on_sweep(&mut self, ctx: &mut impl MonitorContext, stats: &[ProcStats], now: f64) {
         self.bg_cpu.on_sweep(ctx, stats, now);
         self.leaks.on_sweep(ctx, stats, now);
+    }
+
+    pub fn on_ports(
+        &mut self,
+        ctx: &mut impl MonitorContext,
+        usage: &PortUsage,
+        refusals: &[LogEvent],
+        now: f64,
+    ) {
+        self.ports.on_usage(ctx, usage, refusals, now);
     }
 
     pub fn on_freezes(

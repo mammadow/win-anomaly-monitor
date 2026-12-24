@@ -1489,6 +1489,185 @@ pub fn capture_thread(pid: u32, tid: u32) -> Value {
     })
 }
 
+// ── What a capture proves ───────────────────────────────────────────────────
+
+/// System calls (without `Nt`/`Zw`) that wait for a file system or a device.
+const FILE_CALLS: [&str; 14] = [
+    "ReadFile",
+    "WriteFile",
+    "CreateFile",
+    "OpenFile",
+    "DeleteFile",
+    "QueryDirectoryFile",
+    "QueryDirectoryFileEx",
+    "QueryAttributesFile",
+    "QueryFullAttributesFile",
+    "QueryInformationFile",
+    "SetInformationFile",
+    "QueryVolumeInformationFile",
+    "FlushBuffersFile",
+    "FlushBuffersFileEx",
+];
+const DEVICE_CALLS: [&str; 2] = ["DeviceIoControlFile", "FsControlFile"];
+
+/// Name for the graphics component a module belongs to, if it is one.
+fn graphics_component(module: &str) -> Option<&'static str> {
+    const PREFIXES: [(&str, &[&str]); 4] = [
+        (
+            "the NVIDIA graphics driver",
+            &[
+                "nvwgf2um",
+                "nvoglv",
+                "nvldumd",
+                "nvd3dum",
+                "nvdxgdmal",
+                "nvopencl",
+                "nvcuda",
+                "nvapi",
+                "nvgpucomp",
+                "nvrtum",
+                "nvcuvid",
+                "nvencodeapi",
+            ],
+        ),
+        (
+            "the Intel graphics driver",
+            &[
+                "igd", "igc64", "igc32", "igx", "igvk", "ig12", "ig11", "ig9", "ig7",
+            ],
+        ),
+        (
+            "the AMD graphics driver",
+            &[
+                "amdxx", "amdxc", "atidx", "atiumd", "aticfx", "amdvlk", "atio6axx", "amdocl",
+            ],
+        ),
+        (
+            "Direct3D",
+            &["d3d9", "d3d10", "d3d11", "d3d12", "dxgi", "dxcore", "dcomp"],
+        ),
+    ];
+    let m = module.to_ascii_lowercase();
+    PREFIXES
+        .iter()
+        .find(|(_, prefixes)| prefixes.iter().any(|p| m.starts_with(p)))
+        .map(|(name, _)| *name)
+}
+
+/// The cause a capture of a frozen thread of process `pid` shows directly, as an identifier and
+/// the end of the sentence "its UI thread was ...". `None` if the thread was running, idle, or
+/// waiting for something that does not say much, such as an unnamed lock.
+pub fn evidence(cap: &Value, pid: u32) -> Option<(&'static str, String)> {
+    if cap["win32k_lock"].as_bool() == Some(true) {
+        let who = census_digest(&cap["lock_census"], pid)
+            .map(|d| format!(" ({})", d))
+            .unwrap_or_default();
+        return Some(("win32k_lock", who));
+    }
+    let thread = &cap["thread"];
+    if thread["state"].as_str() != Some("Waiting") {
+        return None;
+    }
+    let wait_reason = thread["wait_reason"].as_str().unwrap_or("");
+    let woke_up = thread["context_switches_during_capture"]
+        .as_u64()
+        .is_some_and(|n| n >= 3);
+
+    let frames: Vec<Frame> = cap["stack"]["frames"]
+        .as_array()
+        .map(|f| f.iter().map(Frame::from_json).collect())
+        .unwrap_or_default();
+    let call = frames
+        .first()
+        .filter(|f| f.module.eq_ignore_ascii_case("ntdll.dll"))
+        .and_then(|f| f.symbol.as_deref())
+        .map(|s| s.split('+').next().unwrap_or(s))
+        .and_then(|s| s.strip_prefix("Nt").or_else(|| s.strip_prefix("Zw")));
+
+    // Disk work done piece by piece wakes the thread up all the time and still holds it up.
+    if let Some(call) = call.filter(|c| FILE_CALLS.contains(c)) {
+        let doing = if woke_up {
+            "busy with one file operation after another"
+        } else {
+            "waiting for a file operation"
+        };
+        // Security software hooks these calls, so name a foreign DLL between app and system.
+        let via = frames
+            .iter()
+            .find(|f| !is_plumbing_module(&f.module))
+            .filter(|f| !f.os_module && f.module.to_ascii_lowercase().ends_with(".dll"))
+            .map(|f| format!(" via {}", f.module))
+            .unwrap_or_default();
+        return Some(("sync_file_io", format!("{} (Nt{}{})", doing, call, via)));
+    }
+    if matches!(wait_reason, "PageIn" | "WrPageIn" | "WrPhysicalFault") {
+        return Some((
+            "page_in",
+            "waiting for memory to be read back from disk (page fault)".to_string(),
+        ));
+    }
+    if woke_up {
+        return None;
+    }
+
+    let chain: Vec<WaitNode> = cap["wait_chain"]
+        .as_array()
+        .map(|c| c.iter().map(WaitNode::from_json).collect())
+        .unwrap_or_default();
+    if let Some(owner) = chain
+        .iter()
+        .skip(1)
+        .rev()
+        .find(|n| n.kind == "Thread" && n.pid != 0)
+    {
+        return Some(if owner.pid == pid {
+            (
+                "waiting_on_own_thread",
+                "waiting for another thread of the same program".to_string(),
+            )
+        } else {
+            (
+                "waiting_on_process",
+                format!("waiting for {} (PID {})", owner.process, owner.pid),
+            )
+        });
+    }
+    if matches!(wait_reason, "Suspended" | "WrSuspended") {
+        return Some(("thread_suspended", "suspended".to_string()));
+    }
+    if frames.first().is_some_and(is_message_wait_frame) {
+        return None;
+    }
+    if call.is_some_and(|c| DEVICE_CALLS.contains(&c)) {
+        return Some((
+            "device_call",
+            "waiting for a device or driver to answer a request".to_string(),
+        ));
+    }
+
+    // The code that made the system call: a graphics driver on top of the stack means the GPU
+    // or its kernel driver kept the thread waiting.
+    let graphics: Vec<(&str, &'static str)> = frames
+        .iter()
+        .skip_while(|f| is_plumbing_module(&f.module))
+        .map_while(|f| graphics_component(&f.module).map(|c| (f.module.as_str(), c)))
+        .collect();
+    let vendor = graphics.iter().find(|(_, c)| *c != "Direct3D");
+    if let Some((module, component)) = vendor.or(graphics.first()) {
+        return Some((
+            "graphics_driver_wait",
+            format!("waiting in {} ({})", component, module),
+        ));
+    }
+    if matches!(wait_reason, "DelayExecution" | "WrDelayExecution") {
+        return Some((
+            "thread_sleeping",
+            "paused by its own code (Sleep)".to_string(),
+        ));
+    }
+    None
+}
+
 /// Human-readable multi-line rendering of a capture (for `resmon report -v` / `resmon capture`).
 pub fn render_lines(cap: &Value) -> Vec<String> {
     let mut out = Vec::new();

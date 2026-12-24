@@ -101,6 +101,7 @@ pub fn summarise_samples(samples: &[MetricMap], ref_ts: f64) -> Value {
         "commit_pct",
         "disk_read_bps",
         "disk_write_bps",
+        "disk_latency_ms",
         "net_sent_bps",
         "net_recv_bps",
         "hard_faults_ps",
@@ -410,7 +411,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     String::new()
                 };
                 evidence.push(format!(
-                    "Concurrent system telemetry: CPU {:.0}% (busiest core {:.0}%), DPC {:.1}% + ISR {:.1}%, RAM {:.0}%, Commit {:.0}%{}, Disk {:.1}R/{:.1}W MB/s, GPU {:.0}%.",
+                    "Concurrent system telemetry: CPU {:.0}% (busiest core {:.0}%), DPC {:.1}% + ISR {:.1}%, RAM {:.0}%, Commit {:.0}%{}, Disk {:.1}R/{:.1}W MB/s{}, GPU {:.0}%.",
                     conc["cpu_pct"].as_f64().unwrap_or(0.0),
                     conc["core_max_pct"].as_f64().unwrap_or(0.0),
                     conc["dpc_pct"].as_f64().unwrap_or(0.0),
@@ -420,6 +421,10 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     hf_str,
                     conc["disk_read_mb_s"].as_f64().unwrap_or(0.0),
                     conc["disk_write_mb_s"].as_f64().unwrap_or(0.0),
+                    conc["disk_latency_ms"]
+                        .as_f64()
+                        .map(|ms| format!(" at {:.1} ms per request", ms))
+                        .unwrap_or_default(),
                     conc["gpu_util_pct"].as_f64().unwrap_or(0.0),
                 ));
             } else if around.is_object() {
@@ -436,6 +441,26 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     around["gpu_util_max_pct"].as_f64().unwrap_or(0.0),
                 ));
             }
+            let also: Vec<String> = d["affected"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    let who = match a["source"].as_str().unwrap_or("") {
+                        "compositor" => "dwm.exe",
+                        _ => a["process"].as_str().unwrap_or("?"),
+                    };
+                    format!(
+                        "`{}` ({}, `{}`)",
+                        who,
+                        fmt_duration(a["duration_sec"].as_f64().unwrap_or(0.0)),
+                        a["cause"].as_str().unwrap_or("unknown")
+                    )
+                })
+                .collect();
+            if !also.is_empty() {
+                evidence.push(format!("Frozen at the same time: {}.", also.join(", ")));
+            }
             match cause {
                 "dgpu_wake_latency" => {
                     actions.push(format!(
@@ -451,7 +476,42 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     actions.push("Close or restart top memory-consuming processes so Windows stops paging active UI working sets to disk.".to_string());
                 }
                 "disk_io_stall" => {
-                    actions.push("Check the top I/O process in `concurrent.activity.top_io`; synchronous flushes on the system drive stall UI threads waiting on file handles.".to_string());
+                    actions.push("The disk itself answered slowly (`concurrent.disk_latency_ms`). See which process caused the load in `concurrent.activity.top_io`.".to_string());
+                    actions.push("If requests take this long under little load, check the drive's health (SMART) and its firmware version with the manufacturer's tool.".to_string());
+                }
+                "graphics_driver_wait" => {
+                    actions.push("The thread was waiting inside the graphics driver. Update the GPU driver, or go back to the laptop maker's version if this started after an update.".to_string());
+                    actions.push(format!(
+                        "On a laptop with two GPUs, set `{}` to 'Power saving' in Settings → System → Display → Graphics if it does not need the discrete GPU: waking that GPU up takes time.",
+                        proc_name
+                    ));
+                }
+                "page_in" => {
+                    actions.push(format!(
+                        "Part of `{}` had been moved out of RAM and had to be read back. Once after a long idle time is normal; if it repeats, free some memory (`concurrent.activity.top_memory`).",
+                        proc_name
+                    ));
+                }
+                "sync_file_io" => {
+                    actions.push(format!(
+                        "`{}` opens or reads files on its UI thread. Check whether they are on a network share, a cloud folder or a drive that has gone to sleep, and whether an antivirus scan was running.",
+                        proc_name
+                    ));
+                }
+                "device_call" => {
+                    actions.push("A device or its driver answered late. Look for errors in Device Manager, and unplug USB devices one at a time to find the one responsible.".to_string());
+                }
+                "waiting_on_process" => {
+                    actions.push("The process named in the cause kept this window waiting. Update or restart that one; the frozen program is only its victim.".to_string());
+                }
+                "waiting_on_own_thread" | "thread_sleeping" => {
+                    actions.push(format!(
+                        "This is a problem in `{}` itself. Update it, and if it continues send its developer the captured stack (`resmon report -v`).",
+                        proc_name
+                    ));
+                }
+                "thread_suspended" => {
+                    actions.push("Something paused the program: Windows does this to Store apps in the background, otherwise look for a debugger, a security tool or a \"game booster\".".to_string());
                 }
                 "gpu_compositor_stall" => {
                     actions.push("Check GPU driver stability or press Win+Ctrl+Shift+B to reset the display driver if DWM stalls recur.".to_string());
@@ -1059,6 +1119,82 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 actions.push("Review concurrent processes in event details to verify whether cloud sync, backup, or telemetry upload was expected.".to_string());
             }
         }
+        "port_exhaustion" => {
+            let available = detail_f64(d, &["ports_available"]).unwrap_or(16384.0);
+            let refused = detail_f64(d, &["refused_tcp"]).unwrap_or(0.0)
+                + detail_f64(d, &["refused_udp"]).unwrap_or(0.0);
+            root_cause.push(format!(
+                "Programs held {:.0} TCP and {:.0} UDP ports of the {:.0} that Windows hands out for each.",
+                detail_f64(d, &["tcp_ports"]).unwrap_or(0.0),
+                detail_f64(d, &["udp_ports"]).unwrap_or(0.0),
+                available
+            ));
+            root_cause.push(if refused > 0.0 {
+                format!("Windows refused a port {:.0} time(s): new connections failed in every program, although the network itself worked.", refused)
+            } else {
+                "Once none is left, new connections fail in every program, although the network itself works.".to_string()
+            });
+
+            let top = &d["top_processes"][0];
+            let top_ports = top["ports"].as_f64().unwrap_or(0.0);
+            let holders: Vec<String> = d["top_processes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .map(|p| {
+                    format!(
+                        "`{}` (PID {}): {}",
+                        p["name"].as_str().unwrap_or("?"),
+                        p["pid"],
+                        p["ports"]
+                    )
+                })
+                .collect();
+            if !holders.is_empty() {
+                evidence.push(format!("Ports by program: {}.", holders.join(", ")));
+            }
+            let closed = detail_f64(d, &["time_wait_ports"]).unwrap_or(0.0);
+            let remotes: Vec<String> = d["top_time_wait"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .map(|r| {
+                    let server = match r["process"].as_str() {
+                        Some(name) => format!(" (`{}` on this PC)", name),
+                        None => String::new(),
+                    };
+                    format!(
+                        "{}{}: {}",
+                        r["remote"].as_str().unwrap_or("?"),
+                        server,
+                        r["ports"]
+                    )
+                })
+                .collect();
+            if !remotes.is_empty() {
+                evidence.push(format!(
+                    "{:.0} ports belonged to closed connections (TIME_WAIT), most of them to {}.",
+                    closed,
+                    remotes.join(", ")
+                ));
+            }
+
+            if closed > top_ports {
+                actions.push("A program opens a new connection for every request, and each one blocks its port for up to two minutes after closing. Find the client of the address above and let it reuse connections (keep-alive, a connection pool).".to_string());
+            } else if let Some(name) = top["name"].as_str() {
+                actions.push(format!(
+                    "Restart `{}` to free its ports. If their number climbs again, it does not close its sockets: update it or report the problem to its developer.",
+                    name
+                ));
+            }
+            if refused > 0.0 && detail_f64(d, &["peak_pct"]).unwrap_or(0.0) < 50.0 {
+                actions.push("Most ports were free again when they were counted, so the shortage was short: look for a program that opens many connections at once, such as a port scanner, a torrent client or a test tool.".to_string());
+            }
+            actions
+                .push("`netstat -anoq` lists every port with the PID that holds it.".to_string());
+        }
         "low_disk_space" => {
             let free_gb = detail_f64(d, &["disk_free_gb", "free_gb"]).unwrap_or(0.0);
             root_cause.push(format!(
@@ -1385,6 +1521,18 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
         (
             "upload_burst",
             &["upload", "network", "bandwidth", "net", "sent"],
+        ),
+        (
+            "port_exhaustion",
+            &[
+                "port",
+                "socket",
+                "connection",
+                "connect",
+                "network",
+                "internet",
+                "offline",
+            ],
         ),
         (
             "low_disk_space",
@@ -1759,7 +1907,11 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
 
     if let Some(freezes) = by_kind.get("ui_freeze") {
         let mut by_proc: HashMap<String, usize> = HashMap::new();
+        let mut by_cause: HashMap<String, usize> = HashMap::new();
         for e in freezes {
+            if let Some(cause) = e.details["cause"].as_str() {
+                *by_cause.entry(cause.to_string()).or_insert(0) += 1;
+            }
             let p = e
                 .details
                 .get("process")
@@ -1770,21 +1922,27 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
                 .to_string();
             *by_proc.entry(p).or_insert(0) += 1;
         }
-        let mut top_f: Vec<(String, usize)> = by_proc.into_iter().collect();
-        top_f.sort_by_key(|a| std::cmp::Reverse(a.1));
-        let top_str = top_f
-            .into_iter()
-            .take(3)
-            .map(|(p, c)| format!("{} ({}x)", p, c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let top3 = |counts: HashMap<String, usize>| -> String {
+            let mut top: Vec<(String, usize)> = counts.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top.into_iter()
+                .take(3)
+                .map(|(name, n)| format!("{} ({}x)", name, n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let causes = match top3(by_cause) {
+            c if c.is_empty() => c,
+            c => format!("; causes: {}", c),
+        };
         findings.push(json!({
             "severity": "warning",
             "category": "ui_freeze",
             "summary": format!(
-                "{} UI freeze episode(s) recorded, most often: {}",
+                "{} UI freeze episode(s) recorded, most often: {}{}",
                 freezes.len(),
-                top_str
+                top3(by_proc),
+                causes
             ),
             "event_id": freezes[0].id,
         }));
@@ -1841,6 +1999,36 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
             "summary": format!("System drive low on free space ({:.1} GB free)", free),
             "event_id": e0.id,
         }));
+    }
+
+    if let Some(pe) = by_kind.get("port_exhaustion") {
+        let refused = pe
+            .iter()
+            .filter(|e| {
+                detail_f64(&e.details, &["refused_tcp"]).unwrap_or(0.0)
+                    + detail_f64(&e.details, &["refused_udp"]).unwrap_or(0.0)
+                    > 0.0
+            })
+            .count();
+        let worst = pe
+            .iter()
+            .max_by_key(|e| severity_rank(&e.severity))
+            .unwrap_or(&pe[0]);
+        findings.push(json!({
+            "severity": worst.severity,
+            "category": "port_exhaustion",
+            "summary": format!(
+                "Network ports ran short {} time(s), {} of them with failed connections: {}",
+                pe.len(),
+                refused,
+                worst.title
+            ),
+            "event_id": worst.id,
+        }));
+        actions.push(format!(
+            "Run `resmon explain {}` to see which program used up the network ports.",
+            worst.id
+        ));
     }
 
     if let Some(ub) = by_kind.get("upload_burst") {

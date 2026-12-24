@@ -2,11 +2,12 @@
 //! atomic `state.json` writer, and crash (bugcheck) detection at startup.
 
 use crate::config::MonitorConfig;
-use crate::crashlog::{self, CrashTracker, LogEvent};
+use crate::crashlog::{self, CrashTracker, LogEvent, LogWatch};
 use crate::detector::{AnomalyModel, Trainer};
 use crate::events::{EventManager, EventSink, LiveEventSink};
 use crate::features::{get_metric, get_metric_or, MetricMap, WindowAggregator};
 use crate::logfile;
+use crate::ports;
 use crate::processes::ProcessTracker;
 use crate::responsiveness::ResponsivenessProbe;
 use crate::rules::{summarize_rates, MonitorContext, RuleEngine};
@@ -224,6 +225,8 @@ pub struct Monitor {
     last_tick_ts: Option<f64>,
     last_sleep_clocks: Option<(f64, f64)>,
     next_proc_sweep: f64,
+    /// Windows' own records about programs that got no network port.
+    port_refusals: Result<LogWatch, String>,
     next_flush: f64,
     next_train: f64,
     next_prune: f64,
@@ -303,6 +306,7 @@ impl Monitor {
             last_tick_ts: None,
             last_sleep_clocks: Some(winapi::sleep_clocks()),
             next_proc_sweep: 0.0,
+            port_refusals: LogWatch::new("System", ports::REFUSAL_XPATH),
             next_flush: 0.0,
             next_train,
             next_prune: 0.0,
@@ -328,6 +332,13 @@ impl Monitor {
                 stale_closed
             ),
         );
+        if let Err(ref e) = self.port_refusals {
+            logfile::append(
+                &self.core.cfg.data_dir,
+                "WARN",
+                &format!("Not watching the System log for port shortages: {}", e),
+            );
+        }
         winapi::install_ctrl_handler(Arc::clone(&self.stop));
         // The sampler thread runs in Efficiency Mode (EcoQoS); only the `probe-*` threads need
         // to be scheduled promptly.
@@ -454,10 +465,20 @@ impl Monitor {
         self.last_sleep_clocks = Some(curr_clocks);
         self.core.last_sample = Some(s.clone());
 
-        if now >= self.next_proc_sweep {
+        let sweep_due = now >= self.next_proc_sweep;
+        if sweep_due {
             self.next_proc_sweep = now + self.core.cfg.process_interval_sec;
             let stats = self.core.procs.sweep(now);
             self.rules.on_sweep(&mut self.core, &stats, now);
+        }
+        let refusals = match self.port_refusals {
+            Ok(ref mut watch) => watch.poll(),
+            Err(_) => Vec::new(),
+        };
+        if sweep_due || !refusals.is_empty() {
+            if let Some(usage) = ports::current_usage() {
+                self.rules.on_ports(&mut self.core, &usage, &refusals, now);
+            }
         }
 
         self.core.storage.add_sample(&s);

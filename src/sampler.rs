@@ -2,10 +2,9 @@
 //! NVIDIA GPU sampler (`GpuSampler`).
 
 use crate::config::MonitorConfig;
+use crate::disk::{DiskRates, DiskSampler};
 use crate::features::MetricMap;
-use crate::winapi::{
-    self, CoreTickTimes, NvmlClient, NvmlTelemetry, PdhDiskSampler, SystemPerfCounters,
-};
+use crate::winapi::{self, CoreTickTimes, NvmlClient, NvmlTelemetry};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DISK_FREE_TTL_SEC: f64 = 60.0;
@@ -114,11 +113,11 @@ impl GpuSampler {
 pub struct SystemSampler {
     pub user_idle_after_sec: f64,
     pub gpu: GpuSampler,
-    pdh_disk: Option<PdhDiskSampler>,
+    disks: DiskSampler,
     prev_t: f64,
     prev_cpu_cores: Option<Vec<CoreTickTimes>>,
     prev_dpc_cores: Option<Vec<CoreTickTimes>>,
-    prev_perf: Option<SystemPerfCounters>,
+    prev_hard_faults: Option<u32>,
     prev_net: Option<(u64, u64)>,
     disk_free_gb: f64,
     disk_free_at: f64,
@@ -129,11 +128,11 @@ impl SystemSampler {
         let mut s = Self {
             user_idle_after_sec: cfg.user_idle_after_sec,
             gpu: GpuSampler::new(cfg.gpu_poll_when_awake_sec, cfg.gpu_poll_when_asleep_sec),
-            pdh_disk: PdhDiskSampler::new(),
+            disks: DiskSampler::default(),
             prev_t: mono_now(),
             prev_cpu_cores: winapi::per_core_times(),
             prev_dpc_cores: winapi::per_core_times(),
-            prev_perf: winapi::system_perf_counters(),
+            prev_hard_faults: winapi::hard_fault_count(),
             prev_net: winapi::network_octets(),
             disk_free_gb: f64::NAN,
             disk_free_at: 0.0,
@@ -148,11 +147,9 @@ impl SystemSampler {
         let cores = winapi::per_core_times();
         self.prev_cpu_cores = cores.clone();
         self.prev_dpc_cores = cores;
-        self.prev_perf = winapi::system_perf_counters();
+        self.prev_hard_faults = winapi::hard_fault_count();
         self.prev_net = winapi::network_octets();
-        if let Some(ref mut pdh) = self.pdh_disk {
-            let _ = pdh.sample_rates();
-        }
+        let _ = self.disks.sample();
     }
 
     pub fn sample(&mut self) -> MetricMap {
@@ -167,26 +164,18 @@ impl SystemSampler {
         // 2. RAM & Commit charge
         let (ram_pct, commit_pct) = winapi::memory_and_commit_pct();
 
-        // 3. Disk Read/Write B/s & system-wide Hard Page Faults/s
-        let cur_perf = winapi::system_perf_counters();
-        let (mut disk_read_bps, mut disk_write_bps, hard_faults_ps) =
-            match (self.prev_perf, cur_perf) {
-                (Some(p), Some(c)) => {
-                    let dr = c.io_read_bytes.saturating_sub(p.io_read_bytes) as f64 / dt;
-                    let dw = c.io_write_bytes.saturating_sub(p.io_write_bytes) as f64 / dt;
-                    let hf = c.hard_page_faults.wrapping_sub(p.hard_page_faults) as f64 / dt;
-                    (dr, dw, hf.max(0.0))
-                }
-                _ => (0.0, 0.0, 0.0),
-            };
-        self.prev_perf = cur_perf;
-
-        if let Some(ref mut pdh) = self.pdh_disk {
-            if let Some((pr, pw)) = pdh.sample_rates() {
-                disk_read_bps = pr;
-                disk_write_bps = pw;
-            }
-        }
+        // 3. Physical disk traffic and response time, system-wide hard page faults
+        let hard_faults = winapi::hard_fault_count();
+        let hard_faults_ps = match (self.prev_hard_faults, hard_faults) {
+            (Some(p), Some(c)) => f64::from(c.wrapping_sub(p)) / dt,
+            _ => 0.0,
+        };
+        self.prev_hard_faults = hard_faults;
+        let disk = self.disks.sample().unwrap_or(DiskRates {
+            read_bps: f64::NAN,
+            write_bps: f64::NAN,
+            latency_ms: f64::NAN,
+        });
 
         // 4. Network Sent/Recv B/s
         let cur_net = winapi::network_octets();
@@ -225,8 +214,9 @@ impl SystemSampler {
         map.insert("dpc_max_core_pct".to_string(), dpc_max_core_pct);
         map.insert("ram_pct".to_string(), ram_pct);
         map.insert("commit_pct".to_string(), commit_pct);
-        map.insert("disk_read_bps".to_string(), disk_read_bps);
-        map.insert("disk_write_bps".to_string(), disk_write_bps);
+        map.insert("disk_read_bps".to_string(), disk.read_bps);
+        map.insert("disk_write_bps".to_string(), disk.write_bps);
+        map.insert("disk_latency_ms".to_string(), disk.latency_ms);
         map.insert("net_sent_bps".to_string(), net_sent_bps);
         map.insert("net_recv_bps".to_string(), net_recv_bps);
         map.insert("hard_faults_ps".to_string(), hard_faults_ps);
