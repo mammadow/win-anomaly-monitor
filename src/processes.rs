@@ -1,8 +1,9 @@
 //! Process-level telemetry (`ProcessTracker`) using a single `NtQuerySystemInformation`
-//! kernel sweep every `process_interval_sec` seconds, enriched with cached
-//! command-line script tags (`python.exe [script.py]`), Windows Service tags
-//! (`svchost.exe [SysMain]`), and per-process hard page fault rates.
+//! kernel sweep every `process_interval_sec` seconds, enriched with cached labels from the
+//! command line (`python.exe [script.py]`), Windows Service names (`svchost.exe [SysMain]`),
+//! and per-process hard page fault rates.
 
+use crate::proclabel::{self, Tag};
 use crate::sampler::mono_now;
 use crate::winapi::{self, RawProc};
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ pub struct ProcessTracker {
     pub cmdline_attribution: bool,
     buf: Vec<u8>,
     prev: HashMap<ProcKey, PrevProc>,
-    cmdline_cache: HashMap<ProcKey, Option<String>>,
+    tags: HashMap<ProcKey, Option<String>>,
     history: VecDeque<(f64, Arc<Vec<ProcStats>>)>,
     pub latest: Arc<Vec<ProcStats>>,
     pub foreground_pid: Option<u32>,
@@ -66,7 +67,7 @@ impl ProcessTracker {
             cmdline_attribution: true,
             buf: vec![0u8; 1024 * 1024],
             prev: HashMap::new(),
-            cmdline_cache: HashMap::new(),
+            tags: HashMap::new(),
             history: VecDeque::new(),
             latest: Arc::new(Vec::new()),
             foreground_pid: None,
@@ -89,6 +90,12 @@ impl ProcessTracker {
 
         let raw_list = winapi::iter_processes(&mut self.buf);
         let svc_map = winapi::svchost_service_map();
+        if self.cmdline_attribution {
+            let by_pid: HashMap<u32, &RawProc> = raw_list.iter().map(|p| (p.pid, p)).collect();
+            for p in raw_list.iter().filter(|p| proclabel::needs_tag(&p.name)) {
+                let _ = resolve_tag(&mut self.tags, &by_pid, p, &proclabel::read_tag, 0);
+            }
+        }
 
         let mut cur_prev = HashMap::with_capacity(raw_list.len());
         let mut stats = Vec::with_capacity(raw_list.len());
@@ -128,8 +135,7 @@ impl ProcessTracker {
             cur_prev.insert(key, PrevProc { mono_t: t, raw: p });
         }
 
-        // Prune dead processes from cmdline cache
-        self.cmdline_cache.retain(|k, _| cur_prev.contains_key(k));
+        self.tags.retain(|k, _| cur_prev.contains_key(k));
         self.prev = cur_prev;
         let arc_stats = Arc::new(stats);
         self.latest = Arc::clone(&arc_stats);
@@ -148,30 +154,16 @@ impl ProcessTracker {
         arc_stats
     }
 
-    fn enrich_name(
-        &mut self,
-        key: ProcKey,
-        raw_name: &str,
-        svc_map: &HashMap<u32, String>,
-    ) -> String {
-        if raw_name.eq_ignore_ascii_case("svchost.exe") {
-            if let Some(svc_tag) = svc_map.get(&key.0) {
-                return format!("svchost.exe [{}]", svc_tag);
-            }
-            return raw_name.to_string();
+    fn enrich_name(&self, key: ProcKey, raw_name: &str, svc_map: &HashMap<u32, String>) -> String {
+        let tag = if raw_name.eq_ignore_ascii_case("svchost.exe") {
+            svc_map.get(&key.0)
+        } else {
+            self.tags.get(&key).and_then(Option::as_ref)
+        };
+        match tag {
+            Some(tag) if !tag.is_empty() => format!("{} [{}]", raw_name, tag),
+            _ => raw_name.to_string(),
         }
-        if self.cmdline_attribution && winapi::needs_cmdline_tag(raw_name) {
-            let tag_opt = self
-                .cmdline_cache
-                .entry(key)
-                .or_insert_with(|| winapi::query_process_cmdline_tag(key.0));
-            if let Some(ref tag) = tag_opt {
-                if !tag.is_empty() {
-                    return format!("{} [{}]", raw_name, tag);
-                }
-            }
-        }
-        raw_name.to_string()
     }
 
     pub fn foreground_name(&self) -> Option<String> {
@@ -382,4 +374,125 @@ fn round1(v: f64) -> f64 {
 #[inline]
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// The label of a process, following helpers to the process they work for. Command lines are
+/// read once per process.
+fn resolve_tag(
+    known: &mut HashMap<ProcKey, Option<String>>,
+    by_pid: &HashMap<u32, &RawProc>,
+    p: &RawProc,
+    read: &impl Fn(&str, u32) -> Tag,
+    depth: u32,
+) -> Option<String> {
+    const MAX_DEPTH: u32 = 8;
+    let key = (p.pid, p.create_time);
+    if let Some(tag) = known.get(&key) {
+        return tag.clone();
+    }
+    // The PID may belong to a newer process if the one meant here has ended.
+    let mut tag_of = |pid: u32| {
+        let other = by_pid.get(&pid)?;
+        (other.pid != p.pid && other.create_time <= p.create_time && depth < MAX_DEPTH)
+            .then(|| resolve_tag(known, by_pid, other, read, depth + 1))?
+    };
+    let tag = match read(&p.name, p.pid) {
+        Tag::None => None,
+        Tag::Text(text) => Some(text),
+        Tag::HelperOf { pid, alone } => {
+            tag_of(pid.unwrap_or(p.parent_pid)).or_else(|| alone.map(str::to_string))
+        }
+        Tag::Driven(how) => Some(match tag_of(p.parent_pid) {
+            Some(by) => format!("{}, {}", how, by),
+            None => how.to_string(),
+        }),
+    };
+    known.insert(key, tag.clone());
+    tag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: u32, parent_pid: u32, create_time: i64, name: &str) -> RawProc {
+        RawProc {
+            pid,
+            parent_pid,
+            create_time,
+            name: name.to_string(),
+            cpu_100ns: 0,
+            io_read: 0,
+            io_write: 0,
+            io_other: 0,
+            working_set: 0,
+            private_bytes: 0,
+            threads: 1,
+            handles: 1,
+            hard_faults: 0,
+        }
+    }
+
+    #[test]
+    fn helpers_share_the_label_of_the_process_they_work_for() {
+        let all = [
+            process(10, 1, 100, "python.exe"),
+            process(11, 10, 200, "python.exe"),
+            // Started by a worker that has ended, and whose PID went to a newer process.
+            process(12, 13, 300, "python.exe"),
+            process(13, 1, 400, "python.exe"),
+            process(20, 10, 500, "chrome.exe"),
+            process(21, 20, 600, "chrome.exe"),
+            process(30, 1, 700, "chrome.exe"),
+        ];
+        let read = |_: &str, pid: u32| match pid {
+            10 => Tag::Text("train.py".to_string()),
+            11 | 12 => Tag::HelperOf {
+                pid: None,
+                alone: Some("multiprocessing worker"),
+            },
+            13 => Tag::Text("other.py".to_string()),
+            20 => Tag::Driven("headless"),
+            21 => Tag::HelperOf {
+                pid: Some(20),
+                alone: None,
+            },
+            _ => Tag::None,
+        };
+        let by_pid: HashMap<u32, &RawProc> = all.iter().map(|p| (p.pid, p)).collect();
+        let mut known = HashMap::new();
+        // A helper can come before the process it works for.
+        let labels: Vec<Option<String>> = all
+            .iter()
+            .rev()
+            .map(|p| resolve_tag(&mut known, &by_pid, p, &read, 0))
+            .collect();
+        let labels: Vec<Option<&str>> = labels.iter().rev().map(Option::as_deref).collect();
+        assert_eq!(
+            labels,
+            [
+                Some("train.py"),
+                Some("train.py"),
+                Some("multiprocessing worker"),
+                Some("other.py"),
+                Some("headless, train.py"),
+                Some("headless, train.py"),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn processes_that_claim_each_other_do_not_loop() {
+        let all = [process(1, 2, 5, "a.exe"), process(2, 1, 5, "b.exe")];
+        let by_pid: HashMap<u32, &RawProc> = all.iter().map(|p| (p.pid, p)).collect();
+        let read = |_: &str, _: u32| Tag::HelperOf {
+            pid: None,
+            alone: None,
+        };
+        assert_eq!(
+            resolve_tag(&mut HashMap::new(), &by_pid, &all[0], &read, 0),
+            None
+        );
+    }
 }

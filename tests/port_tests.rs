@@ -110,11 +110,13 @@ fn a_refused_port_is_reported_at_once() {
     let calm = connections(300, 77);
     rule.on_usage(&mut mon, &calm, &[refusal(4231)], 100.0);
     assert_eq!(mon.events.events.len(), 1);
-    assert_eq!(mon.events.events[0].severity, "critical");
+    let ev = &mon.events.events[0];
+    assert_eq!(ev.severity, "warning", "nearly all ports are free");
+    assert!(ev.title.contains("a TCP port once"), "{}", ev.title);
     assert!(
-        mon.events.events[0].title.contains("no free TCP port"),
-        "{}",
-        mon.events.events[0].title
+        !ev.title.contains("PID 77"),
+        "whoever holds a few ports now is not to blame: {}",
+        ev.title
     );
 
     rule.on_usage(&mut mon, &calm, &[], 105.0);
@@ -131,6 +133,70 @@ fn a_refused_port_is_reported_at_once() {
     rule.on_usage(&mut mon, &calm, &[refusal(4231)], 500.0);
     assert_eq!(mon.events.events.len(), 1);
     assert_eq!(mon.events.events[0].details["refused_tcp"], json!(2));
+}
+
+#[test]
+fn a_refused_port_is_critical_if_the_range_is_full() {
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    let mut rule = PortExhaustion::default();
+    let full = connections(percent(99.0), 77);
+    rule.on_usage(&mut mon, &full, &[refusal(4231)], 100.0);
+    let ev = &mon.events.events[0];
+    assert_eq!(ev.severity, "critical");
+    assert!(ev.title.contains("no free TCP port"), "{}", ev.title);
+    assert!(ev.title.contains("most by PID 77"), "{}", ev.title);
+}
+
+/// A program that holds nine ports must not be restarted because another one got none.
+#[test]
+fn a_single_refusal_blames_nobody() {
+    let dir = std::env::temp_dir().join(format!("resmon_refusal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = MonitorConfig {
+        data_dir: dir.clone(),
+        ..MonitorConfig::default()
+    };
+    let mut mon = ReplayMonitor::new(cfg.clone());
+    let now = unix_now();
+    PortExhaustion::default().on_usage(
+        &mut mon,
+        &connections(120, 77),
+        &[refusal(4231)],
+        now - 60.0,
+    );
+    let ev = &mon.events.events[0];
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    storage.insert_event(
+        ev.ts_start,
+        ev.ts_end,
+        &ev.kind,
+        &ev.severity,
+        &ev.title,
+        &ev.details,
+    );
+    let ctx = build_event_context(&storage, &cfg, None, Some("port_exhaustion")).unwrap();
+    let text = offline_explain_event(&ctx, None);
+    assert!(!text.contains("Restart"), "{text}");
+    assert!(!text.contains("PID 77"), "{text}");
+    assert!(text.contains("does not record which program"), "{text}");
+
+    // Up to version 4.3, a single refusal was critical and named the program with most ports.
+    storage.insert_event(
+        now - 30.0,
+        now - 30.0,
+        "port_exhaustion",
+        "critical",
+        "No free TCP port left, most in use by example.exe (20)",
+        &ev.details,
+    );
+    let audit = audit_system_health(&storage, &cfg, 1.0);
+    assert_eq!(audit["status"], json!("WARNING"), "{audit}");
+    let summary = audit["findings"][0]["summary"].as_str().unwrap();
+    assert!(summary.contains("2 time(s)"), "{summary}");
+    assert!(!summary.contains("example.exe"), "{summary}");
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

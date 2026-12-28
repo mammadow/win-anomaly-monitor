@@ -5,12 +5,13 @@ use crate::config::{load_config_with_warnings, locate_config, MonitorConfig};
 use crate::diagnostics::{
     ask_question, audit_system_health, build_event_context, explain_event, SYSTEM_PROMPT,
 };
-use crate::engine::{read_state_file, InstanceLock, Monitor};
+use crate::engine::{is_monitor_process, read_state_file, InstanceLock, Monitor};
 use crate::events::fmt_duration;
 use crate::logfile;
 use crate::replay::tune_grid;
 use crate::sampler::unix_now;
 use crate::storage::{db_summary, Storage};
+use crate::tray;
 use crate::tui::run_top;
 use crate::update;
 use crate::winapi;
@@ -185,7 +186,12 @@ pub fn run_cli(args: CliArgs) -> i32 {
     }
 
     match command {
-        Commands::Run { tray } => cmd_run(cfg, tray),
+        Commands::Run { tray } => {
+            if let Some(path) = &args.config {
+                tray::use_config(path);
+            }
+            cmd_run(cfg, tray)
+        }
         Commands::Status => cmd_status(&cfg),
         Commands::Report {
             hours,
@@ -410,7 +416,7 @@ pub fn cmd_update(cfg: &MonitorConfig, check_only: bool, yes: bool) -> i32 {
 fn running_monitor(cfg: &MonitorConfig) -> Option<u32> {
     let state = read_state_file(&cfg.state_path())?;
     let pid = u32::try_from(state["pid"].as_u64()?).ok()?;
-    (!state["stopped"].as_bool().unwrap_or(false) && winapi::pid_exists(pid)).then_some(pid)
+    (!state["stopped"].as_bool().unwrap_or(false) && is_monitor_process(pid)).then_some(pid)
 }
 
 pub fn cmd_status(cfg: &MonitorConfig) -> i32 {
@@ -428,18 +434,34 @@ pub fn cmd_status(cfg: &MonitorConfig) -> i32 {
                 .unwrap_or(0.0)
         });
         let age = (unix_now() - updated).max(0.0);
-        let stopped = st["stopped"].as_bool().unwrap_or(false);
-        let alive = !stopped && winapi::pid_exists(pid) && age < 60.0;
         let eng = st["engine"].as_str().unwrap_or("python-v3");
-        println!(
-            "Monitor: {} [{}]",
-            if alive {
-                format!("RUNNING (PID {}, updated {:.0}s ago)", pid, age)
+        // The number may belong to another program by now.
+        let running = !st["stopped"].as_bool().unwrap_or(false)
+            && if eng.starts_with("python") {
+                winapi::pid_exists(pid)
             } else {
-                format!("STOPPED (last update {:.0}s ago)", age)
-            },
-            eng
-        );
+                is_monitor_process(pid)
+            };
+        let monitor = if !running {
+            format!("STOPPED (last update {} ago)", fmt_duration(age))
+        } else if age < 60.0 {
+            format!("RUNNING (PID {}, updated {:.0}s ago)", pid, age)
+        } else {
+            format!(
+                "NOT RESPONDING (PID {}, last update {} ago)",
+                pid,
+                fmt_duration(age)
+            )
+        };
+        println!("Monitor: {} [{}]", monitor, eng);
+        let stalls = st["sampling"]["stalls"].as_u64().unwrap_or(0);
+        if stalls > 0 {
+            println!(
+                "Gaps:    {} since the start because the PC was too busy (longest {})",
+                stalls,
+                fmt_duration(st["sampling"]["longest_gap_sec"].as_f64().unwrap_or(0.0))
+            );
+        }
         if let Some(sum) = st["summary"].as_str() {
             println!("Now:     {}", sum);
         }
@@ -885,6 +907,7 @@ pub fn cmd_reset(cfg: &MonitorConfig, yes: bool) -> i32 {
         cfg.data_dir.join("model.npz"),
         cfg.state_path(),
         cfg.events_jsonl_path(),
+        logfile::rotated(&cfg.events_jsonl_path()),
     ] {
         for ext in ["", "-wal", "-shm"] {
             let target = PathBuf::from(format!("{}{}", p.display(), ext));
@@ -970,19 +993,4 @@ pub fn cmd_notify(cfg: &MonitorConfig, action: &str) -> i32 {
             2
         }
     }
-}
-
-pub fn parse_and_run_from<I, T>(itr: I) -> i32
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
-{
-    let args = match CliArgs::try_parse_from(itr) {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = e.print();
-            return 2;
-        }
-    };
-    run_cli(args)
 }

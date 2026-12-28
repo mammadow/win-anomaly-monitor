@@ -276,8 +276,10 @@ pub struct CompletedWindow {
 }
 
 impl WindowAggregator {
-    pub fn new(window_sec: i64) -> Self {
-        let min_samples = (window_sec / 2).max(1) as usize;
+    /// A window counts if at least half of its samples are there.
+    pub fn new(window_sec: i64, sample_interval_sec: f64) -> Self {
+        let expected = window_sec as f64 / sample_interval_sec.max(1e-3);
+        let min_samples = (expected / 2.0).floor().max(1.0) as usize;
         Self {
             window_sec,
             min_samples,

@@ -6,12 +6,15 @@ use crate::sampler::mono_now;
 use crate::update;
 use crate::winapi::{self, BOOL, DWORD, HANDLE, HWND};
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -51,7 +54,14 @@ const TPM_LEFTALIGN: u32 = 0x0000;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_NONOTIFY: u32 = 0x0080;
 
+const QS_ALLINPUT: DWORD = 0x04FF;
+const MWMO_INPUTAVAILABLE: DWORD = 0x0004;
+
 const ICON_RETRY_SEC: f64 = 2.0;
+/// How often the tray thread looks around when nobody wakes it.
+const IDLE_WAIT_MS: DWORD = 1000;
+/// Between two notifications in a row.
+const BALLOON_WAIT_MS: DWORD = 100;
 
 const CMD_OPEN_TOP: usize = 1001;
 const CMD_EXPLAIN_LATEST: usize = 1002;
@@ -136,7 +146,7 @@ extern "system" {
         hWndParent: HWND,
         hMenu: HANDLE,
         hInstance: HANDLE,
-        lpParam: *mut core::ffi::c_void,
+        lpParam: *mut c_void,
     ) -> HWND;
     fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> isize;
     fn PeekMessageW(
@@ -146,6 +156,14 @@ extern "system" {
         wMsgFilterMax: u32,
         wRemoveMsg: u32,
     ) -> BOOL;
+    fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> BOOL;
+    fn MsgWaitForMultipleObjectsEx(
+        nCount: DWORD,
+        pHandles: *const HANDLE,
+        dwMilliseconds: DWORD,
+        dwWakeMask: DWORD,
+        dwFlags: DWORD,
+    ) -> DWORD;
     fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     fn DestroyWindow(hWnd: HWND) -> BOOL;
@@ -168,7 +186,7 @@ extern "system" {
         y: i32,
         nReserved: i32,
         hWnd: HWND,
-        prcRect: *const core::ffi::c_void,
+        prcRect: *const c_void,
     ) -> BOOL;
     fn DestroyMenu(hMenu: HANDLE) -> BOOL;
     fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
@@ -260,8 +278,12 @@ impl TrayController {
 
     pub fn set_tooltip(&self, text: &str) {
         if let Ok(mut g) = self.tooltip.lock() {
+            if *g == text {
+                return;
+            }
             *g = text.to_string();
         }
+        wake_tray();
     }
 
     pub fn paused_until(&self) -> f64 {
@@ -285,6 +307,7 @@ impl TrayController {
 
     pub fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        wake_tray();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -305,6 +328,17 @@ struct TrayActionState {
 }
 
 static TRAY_STATE: Mutex<Option<TrayActionState>> = Mutex::new(None);
+
+/// Window of the tray thread, null without one.
+static TRAY_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Let the tray thread look for something new right away.
+fn wake_tray() {
+    let hwnd = TRAY_WINDOW.load(Ordering::SeqCst);
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+    }
+}
 
 /// Id of the "TaskbarCreated" broadcast. Explorer sends it when it (re)starts, at which point
 /// every tray icon is gone and has to be added again.
@@ -573,15 +607,24 @@ fn resolve_cli_exe() -> Option<std::path::PathBuf> {
     }
 }
 
+/// The `--config` this monitor was started with.
+static CONFIG_ARG: OnceLock<PathBuf> = OnceLock::new();
+
+/// Have the windows opened from the menu use this configuration too.
+pub fn use_config(path: &Path) {
+    let _ = CONFIG_ARG.set(path.to_path_buf());
+}
+
 fn spawn_cli_window(args: &[&str]) {
     use std::os::windows::process::CommandExt;
     let Some(exe) = resolve_cli_exe() else {
         return;
     };
-    let _ = std::process::Command::new(&exe)
-        .args(args)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn();
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(config) = CONFIG_ARG.get() {
+        cmd.arg("--config").arg(config);
+    }
+    let _ = cmd.args(args).creation_flags(CREATE_NEW_CONSOLE).spawn();
 }
 
 struct TrayBalloon {
@@ -609,6 +652,8 @@ pub fn show_balloon_notification(title: &str, body: &str, severity: &str) {
                     body: body.to_string(),
                     severity: severity.to_string(),
                 });
+                drop(q);
+                wake_tray();
                 return;
             }
         }
@@ -751,6 +796,7 @@ fn tray_thread_main(
         if hwnd.is_null() {
             return;
         }
+        TRAY_WINDOW.store(hwnd, Ordering::SeqCst);
 
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
@@ -767,8 +813,11 @@ fn tray_thread_main(
 
         let mut last_tip = String::new();
         let mut msg: MSG = zeroed();
+        let wait = |ms: DWORD| {
+            MsgWaitForMultipleObjectsEx(0, null(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        };
 
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::SeqCst) {
             while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
@@ -786,10 +835,11 @@ fn tray_thread_main(
                     next_add = mono_now() + ICON_RETRY_SEC;
                 }
                 if !icon_added {
-                    thread::sleep(std::time::Duration::from_millis(100));
+                    wait(IDLE_WAIT_MS);
                     continue;
                 }
             }
+            let mut wait_ms = IDLE_WAIT_MS;
             if let Ok(mut q) = PENDING_BALLOONS.lock() {
                 if let Some(balloon) = q.pop_front() {
                     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
@@ -802,6 +852,9 @@ fn tray_thread_main(
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
                     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 }
+                if !q.is_empty() {
+                    wait_ms = BALLOON_WAIT_MS;
+                }
             }
             if let Ok(g) = tooltip.lock() {
                 if *g != last_tip {
@@ -810,10 +863,11 @@ fn tray_thread_main(
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
                 }
             }
-            thread::sleep(std::time::Duration::from_millis(100));
+            wait(wait_ms);
         }
 
         TRAY_ACTIVE.store(false, Ordering::SeqCst);
+        TRAY_WINDOW.store(null_mut(), Ordering::SeqCst);
         let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
         let _ = DestroyWindow(hwnd);
     }

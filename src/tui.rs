@@ -84,6 +84,10 @@ impl Drop for RawTerminal {
     }
 }
 
+const REFRESH: Duration = Duration::from_secs(1);
+/// Rates over a shorter time are mostly noise. The `R` key does not refresh sooner either.
+const MIN_REFRESH: Duration = Duration::from_millis(300);
+
 pub fn run_top(cfg: &MonitorConfig) -> Result<(), String> {
     let _raw = RawTerminal::enter()?;
     let mut terminal =
@@ -101,7 +105,7 @@ fn top_loop(
     let storage = Storage::open_readonly(&cfg.db_path()).ok();
 
     let _ = procs.sweep(unix_now());
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(MIN_REFRESH);
 
     let mut sample = sampler.sample();
     let _ = procs.sweep(unix_now());
@@ -109,6 +113,7 @@ fn top_loop(
     ui_state.push_sample(&sample);
     let mut daemon_state = read_state_file(&cfg.state_path());
     let mut last_refresh = Instant::now();
+    let mut refresh_every = REFRESH;
 
     loop {
         let now = unix_now();
@@ -138,7 +143,7 @@ fn top_loop(
             })
             .map_err(|e| e.to_string())?;
 
-        let timeout = Duration::from_millis(1000)
+        let timeout = refresh_every
             .checked_sub(last_refresh.elapsed())
             .unwrap_or(Duration::from_millis(50));
 
@@ -200,20 +205,15 @@ fn top_loop(
                                 ui_state.modal_scroll = 0;
                             }
                         }
-                        KeyCode::Char('r') | KeyCode::Char('R') => {
-                            sample = sampler.sample();
-                            let _ = procs.sweep(unix_now());
-                            ui_state.push_sample(&sample);
-                            daemon_state = read_state_file(&cfg.state_path());
-                            last_refresh = Instant::now();
-                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') => refresh_every = MIN_REFRESH,
                         _ => {}
                     }
                 }
             }
         }
 
-        if last_refresh.elapsed() >= Duration::from_millis(1000) {
+        if last_refresh.elapsed() >= refresh_every {
+            refresh_every = REFRESH;
             sample = sampler.sample();
             let _ = procs.sweep(unix_now());
             ui_state.push_sample(&sample);
@@ -251,11 +251,10 @@ fn draw_dashboard(
     let dpc = get_metric_or(s, "dpc_pct", 0.0);
     let isr = get_metric_or(s, "isr_pct", 0.0);
     let hf = get_metric_or(s, "hard_faults_ps", 0.0);
-    let dr = get_metric_or(s, "disk_read_bps", 0.0);
-    let dw = get_metric_or(s, "disk_write_bps", 0.0);
-    let ns = get_metric_or(s, "net_sent_bps", 0.0);
-    let nr = get_metric_or(s, "net_recv_bps", 0.0);
-    let free_gb = get_metric_or(s, "disk_free_gb", 0.0);
+    let free = match get_metric(s, "disk_free_gb") {
+        gb if gb.is_finite() => format!("{:.1} GB", gb),
+        _ => "n/a".to_string(),
+    };
     let is_ac = get_metric_or(s, "on_ac", 1.0) >= 0.5;
     let bat_pct = get_metric(s, "battery_pct");
     let bat_w = get_metric(s, "battery_rate_w");
@@ -287,6 +286,8 @@ fn draw_dashboard(
         "GPU: absent".to_string()
     } else if gpu_awake < 0.5 {
         "GPU: asleep (D3cold)".to_string()
+    } else if !get_metric(s, "gpu_util_pct").is_finite() {
+        "GPU: on, but its driver does not answer".to_string()
     } else {
         format!(
             "GPU: {:.0}% | {:.0}°C | {:.0}W | VRAM {:.0}% | {:.0}MHz",
@@ -309,15 +310,15 @@ fn draw_dashboard(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            " DPC+ISR: {:.1}% | Faults: {:.0}/s{} | Disk: {} R / {} W | Net: {} ↓ / {} ↑ | Free: {:.1} GB ({})",
+            " DPC+ISR: {:.1}% | Faults: {:.0}/s{} | Disk: {} R / {} W | Net: {} ↓ / {} ↑ | Free: {} ({})",
             dpc + isr,
             hf,
             mhz_str,
-            fmt_bytes(dr, true),
-            fmt_bytes(dw, true),
-            fmt_bytes(nr, true),
-            fmt_bytes(ns, true),
-            free_gb,
+            fmt_bytes(get_metric(s, "disk_read_bps"), true),
+            fmt_bytes(get_metric(s, "disk_write_bps"), true),
+            fmt_bytes(get_metric(s, "net_recv_bps"), true),
+            fmt_bytes(get_metric(s, "net_sent_bps"), true),
+            free,
             on_ac
         )),
     ]);
@@ -786,4 +787,66 @@ fn render_gauge(f: &mut ratatui::Frame<'_>, area: Rect, title: &str, pct: f64, w
         .percent(clamped.round() as u16)
         .label(format!("{:.1}%", clamped));
     f.render_widget(g, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn screen(width: u16, height: u16, s: &MetricMap, ui: &DashboardState) -> String {
+        let top = [json!({"name": "python.exe [train.py]", "pid": 4242, "private_mb": 900})];
+        let events = [EventRecord {
+            id: 7,
+            ts: 1.7e9,
+            ts_end: 1.7e9,
+            kind: "ui_freeze".to_string(),
+            severity: "critical".to_string(),
+            title: "A window froze".to_string(),
+            details: json!({}),
+            is_open: false,
+        }];
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| draw_dashboard(f, s, &top, &top, &top, &[], &events, None, ui))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn unknown_readings_are_not_shown_as_zero() {
+        let s: MetricMap = [
+            ("disk_read_bps", 2.0 * 1_048_576.0),
+            ("net_sent_bps", 0.0),
+            ("gpu_awake", 1.0),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let text = screen(170, 40, &s, &DashboardState::new());
+        assert!(text.contains("Disk: 2.0 MB/s R / n/a W"), "{text}");
+        assert!(text.contains("Net: n/a ↓ / 0 B/s ↑"), "{text}");
+        assert!(text.contains("Free: n/a"), "{text}");
+        assert!(text.contains("its driver does not answer"), "{text}");
+        assert!(text.contains("python.exe [train.py]"), "{text}");
+        assert!(text.contains("A window froze"), "{text}");
+    }
+
+    #[test]
+    fn a_window_of_any_size_can_be_drawn() {
+        let nothing = MetricMap::new();
+        let mut ui = DashboardState::new();
+        ui.push_sample(&nothing);
+        for modal in [None, Some("What happened. ".repeat(200))] {
+            ui.modal_text = modal;
+            ui.modal_scroll = 90;
+            for view in [ProcView::CpuMemory, ProcView::IoFaults] {
+                ui.view = view;
+                for (width, height) in [(1, 1), (20, 6), (80, 25), (300, 90)] {
+                    screen(width, height, &nothing, &ui);
+                }
+            }
+        }
+    }
 }

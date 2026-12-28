@@ -269,6 +269,10 @@ impl Storage {
         // Additive column migrations on existing v3 `samples` and `windows` tables
         self.ensure_columns("samples", &SAMPLE_COLUMNS[1..]);
         self.ensure_columns("windows", &WINDOW_COLUMNS[1..]);
+        // Left by early versions. `ts` is the primary key, so these only made writing slower.
+        let _ = self.conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_samples_ts; DROP INDEX IF EXISTS idx_windows_ts;",
+        );
         Ok(())
     }
 

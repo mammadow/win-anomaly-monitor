@@ -1,5 +1,5 @@
-//! Native Win32 & NT kernel bindings for system telemetry, process attribution,
-//! UI responsiveness probing, and dynamic NVML GPU monitoring.
+//! Win32 and NT kernel bindings for system telemetry, process attribution and UI
+//! responsiveness probing.
 
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
@@ -22,6 +22,7 @@ pub type NTSTATUS = i32;
 const SYSTEM_PERFORMANCE_INFORMATION: ULONG = 2;
 const SYSTEM_PROCESS_INFORMATION: ULONG = 5;
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: ULONG = 8;
+const SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION: ULONG = 100;
 const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC0000004u32 as i32;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
@@ -31,8 +32,10 @@ const WM_NULL: u32 = 0x0000;
 const SMTO_BLOCK: u32 = 0x0001;
 
 const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
-const THREAD_POWER_THROTTLING: u32 = 4;
+/// `ThreadPowerThrottling` in `THREAD_INFORMATION_CLASS`.
+const THREAD_POWER_THROTTLING: u32 = 3;
 const THREAD_POWER_THROTTLING_CURRENT_VERSION: ULONG = 1;
 const THREAD_POWER_THROTTLING_EXECUTION_SPEED: ULONG = 0x1;
 
@@ -43,6 +46,8 @@ const SERVICE_ACTIVE: DWORD = 0x00000001;
 const SERVICE_KERNEL_DRIVER: DWORD = 0x0000_0001;
 const ERROR_MORE_DATA: DWORD = 234;
 const DESKTOP_READOBJECTS: DWORD = 0x0001;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const MIB_IF_HARDWARE_INTERFACE: u8 = 0x01;
 const MIB_IF_FILTER_INTERFACE: u8 = 0x02;
 
 #[repr(C)]
@@ -101,31 +106,6 @@ struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW {
     DpcTime: i64,
     InterruptTime: i64,
     InterruptCount: ULONG,
-}
-
-/// Prefix of `SYSTEM_PERFORMANCE_INFORMATION` (class 2, 312+ bytes).
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct SYSTEM_PERFORMANCE_INFORMATION_PREFIX {
-    IdleProcessTime: i64,
-    IoReadTransferCount: i64,
-    IoWriteTransferCount: i64,
-    IoOtherTransferCount: i64,
-    IoReadOperationCount: ULONG,
-    IoWriteOperationCount: ULONG,
-    IoOtherOperationCount: ULONG,
-    AvailablePages: ULONG,
-    CommittedPages: ULONG,
-    CommitLimit: ULONG,
-    PeakCommitment: ULONG,
-    PageFaultCount: ULONG,
-    CopyOnWriteCount: ULONG,
-    TransitionCount: ULONG,
-    CacheTransitionCount: ULONG,
-    DemandZeroCount: ULONG,
-    PageReadCount: ULONG,
-    PageReadIoCount: ULONG,
-    _reserved: [u8; 256],
 }
 
 #[repr(C)]
@@ -345,16 +325,6 @@ extern "system" {
 extern "system" {
     fn GetPerformanceInfo(pPerformanceInformation: *mut PERFORMANCE_INFORMATION, cb: DWORD)
         -> BOOL;
-    fn EnumDeviceDrivers(
-        lpImageBase: *mut *mut core::ffi::c_void,
-        cb: DWORD,
-        lpcbNeeded: *mut DWORD,
-    ) -> BOOL;
-    fn GetDeviceDriverBaseNameW(
-        ImageBase: *mut core::ffi::c_void,
-        lpFilename: *mut u16,
-        nSize: DWORD,
-    ) -> DWORD;
 }
 
 #[link(name = "powrprof")]
@@ -397,6 +367,15 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegGetValueW(
+        hkey: HANDLE,
+        lpSubKey: *const u16,
+        lpValue: *const u16,
+        dwFlags: DWORD,
+        pdwType: *mut DWORD,
+        pvData: *mut core::ffi::c_void,
+        pcbData: *mut DWORD,
+    ) -> i32;
     fn OpenSCManagerW(
         lpMachineName: *const u16,
         lpDatabaseName: *const u16,
@@ -420,6 +399,7 @@ extern "system" {
 #[link(name = "iphlpapi")]
 extern "system" {
     fn GetIfTable2(Table: *mut *mut MIB_IF_TABLE2) -> DWORD;
+    fn GetIfEntry2(Row: *mut MIB_IF_ROW2) -> DWORD;
     fn FreeMibTable(Memory: *mut core::ffi::c_void);
 }
 
@@ -427,6 +407,8 @@ extern "system" {
 #[derive(Debug, Clone)]
 pub struct RawProc {
     pub pid: u32,
+    /// The process that started it. That PID may have gone to another process since.
+    pub parent_pid: u32,
     pub create_time: i64,
     pub name: String,
     pub cpu_100ns: i64,
@@ -479,12 +461,13 @@ pub fn iter_processes(buf: &mut Vec<u8>) -> Vec<RawProc> {
                         (e.ImageName.Length / 2) as usize,
                     )
                 };
-                OsString::from_wide(slice).to_string_lossy().into_owned()
+                foreign_text(slice)
             } else {
                 "System".to_string()
             };
             out.push(RawProc {
                 pid,
+                parent_pid: e.InheritedFromUniqueProcessId as u32,
                 create_time: e.CreateTime,
                 name,
                 cpu_100ns: e.UserTime + e.KernelTime,
@@ -506,36 +489,8 @@ pub fn iter_processes(buf: &mut Vec<u8>) -> Vec<RawProc> {
     out
 }
 
-/// Runtime/scripting host executables whose command line should be inspected to
-/// disambiguate which script, module, or app they are running.
-pub fn needs_cmdline_tag(exe_name: &str) -> bool {
-    let lower = exe_name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "python.exe"
-            | "pythonw.exe"
-            | "python3.exe"
-            | "node.exe"
-            | "bun.exe"
-            | "deno.exe"
-            | "pwsh.exe"
-            | "powershell.exe"
-            | "cmd.exe"
-            | "java.exe"
-            | "javaw.exe"
-            | "dotnet.exe"
-            | "ruby.exe"
-            | "wsl.exe"
-    )
-}
-
-/// Query a process's command line via `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`
-/// and extract a concise script/module/argument tag (e.g. `"uvicorn"` or `"train.py"`).
-pub fn query_process_cmdline_tag(pid: u32) -> Option<String> {
-    let raw = query_process_cmdline_raw(pid)?;
-    extract_cmdline_tag(&raw)
-}
-
+/// Full command line of a process (`ProcessCommandLineInformation`), without needing rights to
+/// read its memory.
 pub fn query_process_cmdline_raw(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -570,104 +525,21 @@ pub fn query_process_cmdline_raw(pid: u32) -> Option<String> {
             return None;
         }
         let slice = std::slice::from_raw_parts(ustr.Buffer, (ustr.Length / 2) as usize);
-        Some(OsString::from_wide(slice).to_string_lossy().into_owned())
+        Some(foreign_text(slice))
     }
 }
 
-/// Parse a raw Windows command line string into a short, human-meaningful tag.
-pub fn extract_cmdline_tag(cmdline: &str) -> Option<String> {
-    let tokens = split_windows_cmdline(cmdline);
-    if tokens.len() <= 1 {
-        return None;
-    }
-    let mut i = 1;
-    while i < tokens.len() {
-        let tok = tokens[i].trim();
-        if tok.is_empty() {
-            i += 1;
-            continue;
-        }
-        if tok == "-m" || tok == "-jar" {
-            if let Some(next) = tokens.get(i + 1) {
-                return Some(shorten_token(next));
-            }
-        }
-        if tok == "-c" || tok == "-Command" || tok == "-EncodedCommand" {
-            if let Some(next) = tokens.get(i + 1) {
-                return Some(shorten_token(next));
-            }
-            return Some(tok.to_string());
-        }
-        if tok.starts_with('-') || tok.starts_with('/') {
-            // Skip common runtime flags
-            if matches!(
-                tok,
-                "-File" | "--inspect" | "--max-old-space-size" | "-cp" | "-classpath"
-            ) {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        return Some(shorten_token(tok));
-    }
-    None
-}
-
-fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in cmdline.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn shorten_token(tok: &str) -> String {
-    let normalized = tok.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    let label = if parts.len() >= 2 {
-        let last = parts[parts.len() - 1];
-        let prev = parts[parts.len() - 2];
-        if matches!(
-            last.to_ascii_lowercase().as_str(),
-            "index.js"
-                | "index.ts"
-                | "main.py"
-                | "__init__.py"
-                | "__main__.py"
-                | "server.js"
-                | "cli.js"
-        ) && prev != "."
-        {
-            format!("{}/{}", prev, last)
-        } else {
-            last.to_string()
-        }
-    } else if let Some(&last) = parts.last() {
-        last.to_string()
-    } else {
-        tok.to_string()
-    };
-    if label.chars().count() > 28 {
-        let s: String = label.chars().take(25).collect();
-        format!("{}...", s)
-    } else {
-        label
-    }
+/// Text that another program chose, such as a window title or a command line. Characters that
+/// control a terminal, or turn around what follows them, become spaces.
+pub(crate) fn foreign_text(utf16: &[u16]) -> String {
+    String::from_utf16_lossy(utf16)
+        .chars()
+        .map(|c| match c {
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 /// Map `svchost.exe` PIDs to their hosted Windows Service names, cached for 30 seconds.
@@ -689,58 +561,10 @@ pub fn svchost_service_map() -> HashMap<u32, String> {
 
 fn query_svchost_services() -> HashMap<u32, String> {
     let mut by_pid: HashMap<u32, Vec<String>> = HashMap::new();
-    unsafe {
-        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
-        if scm.is_null() {
-            return HashMap::new();
+    for (name, pid) in running_services(SERVICE_WIN32) {
+        if pid != 0 {
+            by_pid.entry(pid).or_default().push(name);
         }
-        let mut bytes_needed: DWORD = 0;
-        let mut count: DWORD = 0;
-        let mut resume: DWORD = 0;
-        let _ = EnumServicesStatusExW(
-            scm,
-            SC_ENUM_PROCESS_INFO,
-            SERVICE_WIN32,
-            SERVICE_ACTIVE,
-            null_mut(),
-            0,
-            &mut bytes_needed,
-            &mut count,
-            &mut resume,
-            null(),
-        );
-        if GetLastError() == ERROR_MORE_DATA && bytes_needed > 0 && bytes_needed < 4 * 1024 * 1024 {
-            let mut buf = vec![0u8; bytes_needed as usize];
-            resume = 0;
-            let ok = EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                SERVICE_WIN32,
-                SERVICE_ACTIVE,
-                buf.as_mut_ptr(),
-                buf.len() as DWORD,
-                &mut bytes_needed,
-                &mut count,
-                &mut resume,
-                null(),
-            );
-            if ok != 0 && count > 0 {
-                let entries = std::slice::from_raw_parts(
-                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                    count as usize,
-                );
-                for entry in entries {
-                    let pid = entry.ServiceStatusProcess.dwProcessId;
-                    if pid != 0 && !entry.lpServiceName.is_null() {
-                        let name = wide_ptr_to_string(entry.lpServiceName);
-                        if !name.is_empty() {
-                            by_pid.entry(pid).or_default().push(name);
-                        }
-                    }
-                }
-            }
-        }
-        let _ = CloseServiceHandle(scm);
     }
 
     let mut out = HashMap::new();
@@ -752,6 +576,53 @@ fn query_svchost_services() -> HashMap<u32, String> {
             format!("{}, {} +{}", names[0], names[1], names.len() - 2)
         };
         out.insert(pid, tag);
+    }
+    out
+}
+
+/// Name and PID of every running service of a type. Drivers have no process and get PID 0.
+fn running_services(kind: DWORD) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
+        if scm.is_null() {
+            return out;
+        }
+        let mut buf: Vec<u64> = Vec::new();
+        // Services can start between two calls.
+        for _ in 0..4 {
+            let mut needed: DWORD = 0;
+            let mut count: DWORD = 0;
+            let mut resume: DWORD = 0;
+            let ok = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                kind,
+                SERVICE_ACTIVE,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * size_of::<u64>()) as DWORD,
+                &mut needed,
+                &mut count,
+                &mut resume,
+                null(),
+            );
+            if ok != 0 {
+                let entries = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    if buf.is_empty() { 0 } else { count as usize },
+                );
+                out.extend(entries.iter().filter_map(|e| {
+                    let name = wide_ptr_to_string(e.lpServiceName);
+                    (!name.is_empty()).then_some((name, e.ServiceStatusProcess.dwProcessId))
+                }));
+                break;
+            }
+            if GetLastError() != ERROR_MORE_DATA || needed > 4 * 1024 * 1024 {
+                break;
+            }
+            buf.resize(buf.len() + needed as usize / size_of::<u64>() + 512, 0);
+        }
+        let _ = CloseServiceHandle(scm);
     }
     out
 }
@@ -780,30 +651,32 @@ pub struct CoreTickTimes {
 
 /// Query per-logical-processor CPU, DPC, and ISR cumulative 100-ns tick counters.
 pub fn per_core_times() -> Option<Vec<CoreTickTimes>> {
-    let n_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1);
-    let mut entries = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW::default(); n_cpus + 16];
-    let mut ret_len: ULONG = 0;
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
-            entries.as_mut_ptr() as *mut _,
-            (entries.len() * size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW>()) as ULONG,
-            &mut ret_len,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    let actual_count =
-        (ret_len as usize) / size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW>();
-    if actual_count == 0 {
-        return None;
+    const ENTRY: usize = size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW>();
+    // This process may be limited to fewer processors than the PC has.
+    let mut entries = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_RAW::default(); 64];
+    loop {
+        let mut ret_len: ULONG = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                entries.as_mut_ptr() as *mut _,
+                (entries.len() * ENTRY) as ULONG,
+                &mut ret_len,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH && entries.len() < 4096 {
+            entries.resize(entries.len() * 2, Default::default());
+            continue;
+        }
+        let count = ret_len as usize / ENTRY;
+        if status != 0 || count == 0 {
+            return None;
+        }
+        entries.truncate(count);
+        break;
     }
     Some(
-        entries[..actual_count]
+        entries
             .iter()
             .map(|c| CoreTickTimes {
                 idle: c.IdleTime,
@@ -816,68 +689,215 @@ pub fn per_core_times() -> Option<Vec<CoreTickTimes>> {
     )
 }
 
-/// System-wide count of page reads from disk (hard faults); wraps around.
-pub fn hard_fault_count() -> Option<u32> {
-    unsafe {
-        let mut info: SYSTEM_PERFORMANCE_INFORMATION_PREFIX = zeroed();
+/// How long the processors worked since Windows started, and that time multiplied by their speed
+/// in percent of [`base_clock_mhz`]. Both are sums over all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockTicks {
+    pub busy: u64,
+    pub busy_x_pct: u64,
+}
+
+/// Read what Windows knows about the speed of the processors. The clock rate it returns
+/// elsewhere (`CallNtPowerInformation`) is the nominal one on current processors.
+pub fn clock_ticks() -> Option<ClockTicks> {
+    let mut buf = vec![0u8; 4096];
+    loop {
         let mut ret_len: ULONG = 0;
-        let status = NtQuerySystemInformation(
-            SYSTEM_PERFORMANCE_INFORMATION,
-            &mut info as *mut _ as *mut _,
-            size_of::<SYSTEM_PERFORMANCE_INFORMATION_PREFIX>() as ULONG,
-            &mut ret_len,
-        );
-        // Either 0 (STATUS_SUCCESS) or STATUS_INFO_LENGTH_MISMATCH if prefix was filled
-        (status == 0 || ret_len >= 88).then_some(info.PageReadIoCount)
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as ULONG,
+                &mut ret_len,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        buf.truncate(ret_len as usize);
+        return if status == 0 {
+            parse_clock_ticks(&buf)
+        } else {
+            None
+        };
     }
 }
 
-/// Query RAM usage % and Commit charge % (RAM + pagefile).
-pub fn memory_and_commit_pct() -> (f64, f64) {
-    let mut ram_pct = 0.0;
+/// `SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION`: the number of processors and the offset of each
+/// one's list, which has the time spent at each speed.
+fn parse_clock_ticks(raw: &[u8]) -> Option<ClockTicks> {
+    const STATE: usize = 16;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(*raw.get(at..)?.first_chunk()?) as usize);
+    let u64_at = |at: usize| Some(u64::from_le_bytes(*raw.get(at..)?.first_chunk()?));
+    let mut sum = ClockTicks::default();
+    for cpu in 0..u32_at(0)? {
+        let list = u32_at(4 + 4 * cpu)?;
+        for state in 0..u32_at(list + 4)? {
+            let entry = list + 8 + STATE * state;
+            let time = u64_at(entry)?;
+            let pct = u64::from(*raw.get(entry + 8)?);
+            sum.busy = sum.busy.saturating_add(time);
+            sum.busy_x_pct = sum.busy_x_pct.saturating_add(time.saturating_mul(pct));
+        }
+    }
+    Some(sum)
+}
+
+/// Registry key that describes the first processor.
+pub(crate) const CPU0_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+
+/// The clock rate that Windows measured at its start: the base speed in the Task Manager.
+pub fn base_clock_mhz() -> Option<f64> {
+    let value = reg_value(CPU0_KEY, "~MHz", RRF_RT_REG_DWORD)?;
+    let mhz = u32::from_le_bytes(*value.first_chunk()?);
+    (mhz > 0).then(|| f64::from(mhz))
+}
+
+pub(crate) const RRF_RT_REG_SZ: DWORD = 0x0000_0002;
+pub(crate) const RRF_RT_REG_BINARY: DWORD = 0x0000_0008;
+pub(crate) const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
+
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A registry value below `HKEY_LOCAL_MACHINE`, if it has the type in `flags`.
+pub(crate) fn reg_value(key: &str, value: &str, flags: DWORD) -> Option<Vec<u8>> {
+    /// Sign-extended like the SDK's `(HKEY)(ULONG_PTR)(LONG)0x80000002`.
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    let (key, value) = (wide(key), wide(value));
+    let mut buf = vec![0u8; 512];
+    let mut size = buf.len() as DWORD;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE as HANDLE,
+            key.as_ptr(),
+            value.as_ptr(),
+            flags,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(size as usize);
+    Some(buf)
+}
+
+/// System-wide count of page reads from disk (hard faults); wraps around.
+pub fn hard_fault_count() -> Option<u32> {
+    // `PageReadIoCount` in `SYSTEM_PERFORMANCE_INFORMATION`, which grows with Windows versions:
+    // four 64-bit counters, then 32-bit ones.
+    const PAGE_READ_IO_COUNT: usize = (4 * 8 + 13 * 4) / size_of::<u32>();
+    let mut buf = vec![0u32; 256];
+    loop {
+        let bytes = buf.len() * size_of::<u32>();
+        let mut ret_len: ULONG = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PERFORMANCE_INFORMATION,
+                buf.as_mut_ptr() as *mut _,
+                bytes as ULONG,
+                &mut ret_len,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH && (ret_len as usize) > bytes && bytes < 65_536 {
+            buf.resize(ret_len as usize / size_of::<u32>() + 1, 0);
+            continue;
+        }
+        return (status == 0).then(|| buf[PAGE_READ_IO_COUNT]);
+    }
+}
+
+/// Memory in use and what limits it.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryStatus {
+    pub ram_pct: f64,
+    pub commit_pct: f64,
+    pub ram_bytes: f64,
+    /// RAM and page file together.
+    pub commit_limit_bytes: f64,
+}
+
+/// Read RAM and commit charge. A value that cannot be read is NaN.
+pub fn memory_status() -> MemoryStatus {
+    let mut out = MemoryStatus {
+        ram_pct: f64::NAN,
+        commit_pct: f64::NAN,
+        ram_bytes: f64::NAN,
+        commit_limit_bytes: f64::NAN,
+    };
     unsafe {
         let mut mem: MEMORYSTATUSEX = zeroed();
         mem.dwLength = size_of::<MEMORYSTATUSEX>() as DWORD;
         if GlobalMemoryStatusEx(&mut mem) != 0 && mem.ullTotalPhys > 0 {
             let used = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
-            ram_pct = (used as f64) / (mem.ullTotalPhys as f64) * 100.0;
+            out.ram_bytes = mem.ullTotalPhys as f64;
+            out.ram_pct = (used as f64) / out.ram_bytes * 100.0;
         }
-    }
 
-    let mut commit_pct = f64::NAN;
-    unsafe {
         let mut pi: PERFORMANCE_INFORMATION = zeroed();
         pi.cb = size_of::<PERFORMANCE_INFORMATION>() as DWORD;
         if GetPerformanceInfo(&mut pi, pi.cb) != 0 && pi.CommitLimit > 0 {
-            commit_pct = (pi.CommitTotal as f64) / (pi.CommitLimit as f64) * 100.0;
+            out.commit_pct = (pi.CommitTotal as f64) / (pi.CommitLimit as f64) * 100.0;
+            out.commit_limit_bytes = (pi.CommitLimit as f64) * (pi.PageSize as f64);
         }
     }
-    (ram_pct, commit_pct)
+    out
 }
 
-/// Total network bytes sent and received across all non-loopback interfaces via `GetIfTable2`.
-pub fn network_octets() -> Option<(u64, u64)> {
+/// Traffic counters of one network interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetCounters {
+    pub luid: u64,
+    /// A network adapter, as opposed to a VPN, a virtual switch or a tunnel. Their traffic
+    /// passes through an adapter too.
+    pub hardware: bool,
+    pub sent: u64,
+    pub received: u64,
+}
+
+/// Byte counters of all network interfaces except loopback, via `GetIfTable2`.
+pub fn network_counters() -> Option<Vec<NetCounters>> {
     unsafe {
         let mut table_ptr: *mut MIB_IF_TABLE2 = null_mut();
         if GetIfTable2(&mut table_ptr) != 0 || table_ptr.is_null() {
             return None;
         }
         let num = (*table_ptr).NumEntries as usize;
-        let rows_ptr = (*table_ptr).Table.as_ptr();
-        let rows = std::slice::from_raw_parts(rows_ptr, num);
-        let mut sent: u64 = 0;
-        let mut recv: u64 = 0;
-        for row in rows {
-            // Skip software loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24) and NDIS filter layers
-            // (FilterInterface bit 1 = 0x02) that duplicate the underlying NIC's byte counters.
-            if row.Type == 24 || (row.InterfaceAndOperStatusFlags & MIB_IF_FILTER_INTERFACE) != 0 {
-                continue;
-            }
-            sent = sent.wrapping_add(row.OutOctets);
-            recv = recv.wrapping_add(row.InOctets);
-        }
+        let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), num);
+        let counters = rows
+            .iter()
+            // NDIS filter layers repeat the counters of the adapter below them.
+            .filter(|row| {
+                row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                    && (row.InterfaceAndOperStatusFlags & MIB_IF_FILTER_INTERFACE) == 0
+            })
+            .map(net_counters)
+            .collect();
         FreeMibTable(table_ptr as *mut _);
-        Some((sent, recv))
+        Some(counters)
+    }
+}
+
+/// Byte counters of one network interface, via `GetIfEntry2`. `None` if it does not exist.
+pub fn interface_counters(luid: u64) -> Option<NetCounters> {
+    unsafe {
+        let mut row: MIB_IF_ROW2 = zeroed();
+        row.InterfaceLuid = luid;
+        (GetIfEntry2(&mut row) == 0).then(|| net_counters(&row))
+    }
+}
+
+fn net_counters(row: &MIB_IF_ROW2) -> NetCounters {
+    NetCounters {
+        luid: row.InterfaceLuid,
+        hardware: (row.InterfaceAndOperStatusFlags & MIB_IF_HARDWARE_INTERFACE) != 0,
+        sent: row.OutOctets,
+        received: row.InOctets,
     }
 }
 
@@ -945,7 +965,7 @@ pub fn on_ac_power() -> f64 {
     }
 }
 
-/// Live battery state and per-core CPU frequency telemetry from `powrprof.dll`
+/// Live battery state and CPU clock limits from `powrprof.dll`
 /// (`CallNtPowerInformation`), requiring zero elevation and zero kernel drivers.
 #[derive(Debug, Clone, Copy)]
 pub struct PowerTelemetry {
@@ -954,7 +974,6 @@ pub struct PowerTelemetry {
     pub battery_rate_w: f64,
     pub battery_charging: bool,
     pub battery_discharging: bool,
-    pub cpu_mhz: f64,
     pub cpu_max_mhz: f64,
     pub cpu_mhz_limit: f64,
 }
@@ -967,14 +986,13 @@ impl Default for PowerTelemetry {
             battery_rate_w: f64::NAN,
             battery_charging: false,
             battery_discharging: false,
-            cpu_mhz: f64::NAN,
             cpu_max_mhz: f64::NAN,
             cpu_mhz_limit: f64::NAN,
         }
     }
 }
 
-/// Query battery charge/wattage (`SystemBatteryState = 5`) and CPU frequencies (`ProcessorInformation = 11`).
+/// Query battery charge/wattage (`SystemBatteryState = 5`) and CPU clock limits (`ProcessorInformation = 11`).
 pub fn power_telemetry() -> PowerTelemetry {
     const SYSTEM_BATTERY_STATE_LEVEL: i32 = 5;
     const PROCESSOR_INFORMATION_LEVEL: i32 = 11;
@@ -1018,7 +1036,6 @@ pub fn power_telemetry() -> PowerTelemetry {
                 cpus.iter().filter(|c| c.MaxMhz > 0).collect();
             if !valid.is_empty() {
                 let cnt = valid.len() as f64;
-                out.cpu_mhz = valid.iter().map(|c| c.CurrentMhz as f64).sum::<f64>() / cnt;
                 out.cpu_max_mhz = valid.iter().map(|c| c.MaxMhz as f64).sum::<f64>() / cnt;
                 out.cpu_mhz_limit = valid.iter().map(|c| c.MhzLimit as f64).sum::<f64>() / cnt;
             }
@@ -1107,13 +1124,7 @@ pub fn window_owner(hwnd: usize) -> (u32, u32) {
 pub fn window_title(hwnd: usize) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
-    if n > 0 {
-        OsString::from_wide(&buf[..n as usize])
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        String::new()
-    }
+    foreign_text(&buf[..n.max(0) as usize])
 }
 
 /// Executable basename (e.g. `"chrome.exe"`) for `pid` via `QueryFullProcessImageNameW`.
@@ -1133,9 +1144,7 @@ pub fn process_image_name(pid: u32) -> Option<String> {
         if ok == 0 || size == 0 {
             return None;
         }
-        let full = OsString::from_wide(&buf[..size as usize])
-            .to_string_lossy()
-            .into_owned();
+        let full = foreign_text(&buf[..size as usize]);
         let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
         Some(base)
     }
@@ -1186,13 +1195,7 @@ pub fn is_hung_window(hwnd: usize) -> bool {
 pub fn window_class_name(hwnd: usize) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
-    if n > 0 {
-        OsString::from_wide(&buf[..n as usize])
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        String::new()
-    }
+    foreign_text(&buf[..n.max(0) as usize])
 }
 
 /// If `hwnd` is a `(Not Responding)` DWM `"Ghost"` window, resolve the real underlying hung window.
@@ -1233,46 +1236,46 @@ pub fn dwm_flush() -> i32 {
     unsafe { DwmFlush() }
 }
 
-/// Boost the calling thread to `THREAD_PRIORITY_HIGHEST` and disable EcoQoS power throttling.
-pub fn boost_current_thread() -> bool {
+/// Set the priority of the calling thread, and whether Windows runs it on efficiency cores at
+/// low clock speeds (EcoQoS). Returns whether both took effect.
+fn schedule_current_thread(priority: i32, eco: bool) -> bool {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if eco {
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
     unsafe {
         let th = GetCurrentThread();
-        let prio_ok = SetThreadPriority(th, THREAD_PRIORITY_HIGHEST) != 0;
-        let state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
-        };
-        let _ = SetThreadInformation(
+        let prio_ok = SetThreadPriority(th, priority) != 0;
+        let qos_ok = SetThreadInformation(
             th,
             THREAD_POWER_THROTTLING,
             &state as *const _ as *const _,
             size_of::<THREAD_POWER_THROTTLING_STATE>() as DWORD,
-        );
-        prio_ok
+        ) != 0;
+        prio_ok && qos_ok
     }
 }
 
-/// Enable Windows Efficiency Mode (`EcoQoS` + below-normal priority) on background worker
-/// threads so 1 Hz sampling and kNN training favor Efficiency (E) cores without competing
-/// with foreground apps or HighQoS UI probe threads.
-pub fn set_current_thread_eco_qos() -> bool {
-    unsafe {
-        let th = GetCurrentThread();
-        let prio_ok = SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL) != 0;
-        let state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        };
-        let _ = SetThreadInformation(
-            th,
-            THREAD_POWER_THROTTLING,
-            &state as *const _ as *const _,
-            size_of::<THREAD_POWER_THROTTLING_STATE>() as DWORD,
-        );
-        prio_ok
-    }
+/// For threads that measure how responsive the PC is: they have to run at once.
+pub fn boost_current_thread() -> bool {
+    schedule_current_thread(THREAD_PRIORITY_HIGHEST, false)
+}
+
+/// For threads that take a reading every second or so. They need little CPU time and stay on
+/// efficiency cores, but have to get their turn while the CPU is fully loaded: that is when
+/// the readings matter most.
+pub fn set_sampler_priority() -> bool {
+    schedule_current_thread(THREAD_PRIORITY_ABOVE_NORMAL, true)
+}
+
+/// For long calculations, which must not slow anything else down.
+pub fn set_background_priority() -> bool {
+    schedule_current_thread(THREAD_PRIORITY_BELOW_NORMAL, true)
 }
 
 static CTRL_STOP_FLAG: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
@@ -1352,770 +1355,189 @@ pub fn sleep_clocks() -> (f64, f64) {
     }
 }
 
-/// Enumerate loaded non-inbox kernel drivers (`.sys`) for DPC/ISR storm attribution.
+/// Kernel drivers that belong to Windows, by service name.
+#[rustfmt::skip]
+const INBOX_DRIVERS: &[&str] = &[
+    "3ware", "acpi", "acpipagr", "acpipmi", "acpitime", "acx01000", "adp80xx", "afd", "afunix",
+    "ahcache", "amdk8", "amdppm", "appvstr", "bam", "basicdisplay", "basicrender", "bcmfn2",
+    "beep", "bfs", "bindflt", "bowser", "bthavrcptg", "bthenum", "bthhfenum", "bthleenum",
+    "bthmini", "bthmodem", "bthpan", "bthport", "bthusb", "buttonconverter", "cad", "cdfs",
+    "cdrom", "cht4iscsi", "cht4vbd", "ci", "cimfs", "circlass", "classpnp", "cldflt", "clfs",
+    "clipsp", "cmbatt", "cmimcext", "cng", "cnghwassist", "compositebus", "condrv", "crashdmp",
+    "csc", "dam", "dfsc", "disk", "dmvsc", "drmk", "drmkaud", "dxgkrnl", "ebdrv", "ehstorclass",
+    "ehstortcgdrv", "errdev", "exfat", "fastfat", "fdc", "filecrypt", "fileinfo", "filetrace",
+    "flpydisk", "fltmgr", "fs_rec", "fsdepends", "fvevol", "fwpkclnt", "gameflt", "gencounter",
+    "genericusbfn", "gpio_clx", "gpioclx0101", "gpuenergydrv", "hdaudaddservice", "hdaudbus",
+    "hidbatt", "hidbth", "hidi2c", "hidinterrupt", "hidirkbd", "hidspi", "hidusb", "hp_samd",
+    "http", "hvcrash", "hvservice", "hvsocketcontrol", "hwnclx0101", "i8042prt", "intelide",
+    "intelpep", "intelppm", "iorate", "ipfltdrv", "ipmidrv", "ipnat", "ipt", "isapnp",
+    "iscsiprt", "itsas35i", "kbdclass", "kbdhid", "kdnic", "ksecdd", "ksecpkg", "ksthunk",
+    "lltdio", "lsi_sas", "lsi_sas2i", "lsi_sas3i", "lsi_sss", "luafv", "lxss", "mausbhost",
+    "mausbip", "megasas", "megasas2i", "megasas35i", "megasr",
+    "microsoft_bluetooth_avrcptransport", "mlx4_bus", "mmcss", "modem", "monitor", "mouclass",
+    "mouhid", "mountmgr", "mpsdrv", "mrxsmb", "mrxsmb20", "msbridge", "msfs", "msgpiowin32",
+    "mshidkmdf", "mshidumdf", "msisadrv", "mskssrv", "mslldp", "msquic", "msrpc", "mssecflt",
+    "mssmbios", "mstape", "mtconfig", "mup", "mvumis", "nativewifip", "ndis", "ndiscap",
+    "ndisimplatform", "ndistapi", "ndisuio", "ndisvirtualbus", "ndiswan", "ndiswanlegacy",
+    "ndproxy", "ndu", "netadaptercx", "netbios", "netbt", "netvsc", "npfs", "npsvctrig",
+    "nsiproxy", "ntfs", "ntosext", "null", "nvdimm", "nvmedisk", "nvraid", "nvstor", "p9rdr",
+    "pacer", "parport", "partmgr", "pci", "pciide", "pcmcia", "pcw", "pdc", "peauth",
+    "percsas2i", "percsas3i", "pktmon", "pmem", "pnpmanager", "portcls", "pptpminiport", "prm",
+    "processor", "psched", "pshed", "qwavedrv", "rasacd", "rasagilevpn", "rasl2tp", "raspppoe",
+    "raspptp", "rassstp", "rdbss", "rdpbus", "rdpdr", "rdpvideominiport", "rdyboost", "refs",
+    "refsv1", "rfcomm", "rhproxy", "rspndr", "sbp2port", "scfilter", "scmbus", "sdbus", "sdfrd",
+    "sdstor", "sercx", "sercx2", "serenum", "serial", "sermouse", "sfloppy", "sgrmagent",
+    "sisraid2", "sisraid4", "smartcard", "smb", "spaceport", "spatialgraphfilter", "spbcx",
+    "srv2", "srvnet", "stexstor", "storahci", "storflt", "stornvme", "storport", "storqosflt",
+    "storufs", "storvsc", "storvsp", "swenum", "synth3dvsc", "tcpip", "tcpip6", "tcpipreg",
+    "tdx", "terminpt", "tm", "tpm", "tsusbflt", "tsusbhub", "tunnel", "uaspstor", "ucm",
+    "ucmcx0101", "ucmtcpcicx", "ucmucsiacpiclient", "ucmucsicx0101", "ucmusbdevice", "ucpd",
+    "ucx01000", "udecx", "udfs", "uefi", "ufx01000", "ufxchipidea", "ufxsynopsys", "umbus",
+    "umpass", "unionfs", "urschipidea", "urscx0101", "urssynopsys", "usbaudio", "usbaudio2",
+    "usbccgp", "usbcir", "usbehci", "usbhub", "usbhub3", "usbohci", "usbprint", "usbser",
+    "usbstor", "usbuhci", "usbvideo", "usbxhci", "vdrvroot", "verifierext", "vfpext", "vhdmp",
+    "vhdparser", "vhf", "vid", "vmbus", "vmbushid", "vmbusr", "vmgid", "vmsmp", "vmsnpxy",
+    "vmsp", "vmsproxy", "volmgr", "volmgrx", "volsnap", "volume", "vpci", "vpcivsp", "vsmraid",
+    "vstxraid", "vwifibus", "vwififlt", "vwifimp", "wacompen", "wanarp", "wanarpv6", "wcifs",
+    "wcnfs", "wdboot", "wdf01000", "wdfilter", "wdiwifi", "wdnisdrv", "werkernel", "wfplwfs",
+    "wimfsf", "wimmount", "win32k", "win32kbase", "win32kfull", "windowstrustedrt",
+    "windowstrustedrtproxy", "winhvr", "winmad", "winnat", "winusb", "winverbs", "wmiacpi",
+    "wmilib", "wof", "wpdusb", "wpprecorder", "ws2ifsl", "wtd", "wudfpf", "wudfrd", "wudfwpdfs",
+    "wudfwpdmtp", "xboxgip", "xinputhid", "xvdd",
+];
+
+/// Kernel drivers in use that did not come with Windows. Those that hold up other work most
+/// often come first: graphics, network, storage and sound.
 pub fn loaded_third_party_drivers() -> Vec<String> {
-    unsafe {
-        let mut bases = vec![null_mut::<core::ffi::c_void>(); 1024];
-        let mut needed: DWORD = 0;
-        if EnumDeviceDrivers(
-            bases.as_mut_ptr(),
-            (bases.len() * size_of::<*mut core::ffi::c_void>()) as DWORD,
-            &mut needed,
-        ) == 0
-        {
-            return Vec::new();
-        }
-        let count = (needed as usize / size_of::<*mut core::ffi::c_void>()).min(bases.len());
-        let inbox: HashSet<&str> = [
-            "ntoskrnl.exe",
-            "hal.dll",
-            "kd.dll",
-            "mcupdate_genuineintel.dll",
-            "mcupdate_authenticamd.dll",
-            "clfs.sys",
-            "tm.sys",
-            "pshed.dll",
-            "bootvid.dll",
-            "fltmgr.sys",
-            "msrpc.sys",
-            "ksecdd.sys",
-            "clipsp.sys",
-            "cmimcext.sys",
-            "werkernel.sys",
-            "ntosext.sys",
-            "ci.dll",
-            "cng.sys",
-            "acpiex.sys",
-            "mssecflt.sys",
-            "acpi.sys",
-            "wmilib.sys",
-            "WppRecorder.sys",
-            "SgrmAgent.sys",
-            "pci.sys",
-            "tpm.sys",
-            "intelpep.sys",
-            "WindowsTrustedRT.sys",
-            "IntelTA.sys",
-            "WindowsTrustedRTProxy.sys",
-            "pcw.sys",
-            "msisadrv.sys",
-            "vdrvroot.sys",
-            "pdc.sys",
-            "cea.sys",
-            "partmgr.sys",
-            "spaceport.sys",
-            "volmgr.sys",
-            "volmgrx.sys",
-            "mountmgr.sys",
-            "stornvme.sys",
-            "ehstorclass.sys",
-            "fileinfo.sys",
-            "wof.sys",
-            "ntfs.sys",
-            "fs_rec.sys",
-            "ksecpkg.sys",
-            "fwpkclnt.sys",
-            "wfplwfs.sys",
-            "fvevol.sys",
-            "volume.sys",
-            "volsnap.sys",
-            "rdyboost.sys",
-            "mup.sys",
-            "iorate.sys",
-            "disk.sys",
-            "clasPNP.sys",
-        ]
+    let names = running_services(SERVICE_KERNEL_DRIVER)
         .into_iter()
+        .map(|(name, _)| name)
         .collect();
-
-        let mut notable = Vec::new();
-        let mut buf = [0u16; 260];
-        for &base in &bases[..count] {
-            if base.is_null() {
-                continue;
-            }
-            let len = GetDeviceDriverBaseNameW(base, buf.as_mut_ptr(), buf.len() as DWORD);
-            if len > 0 {
-                let name = OsString::from_wide(&buf[..len as usize])
-                    .to_string_lossy()
-                    .into_owned();
-                if !inbox.contains(name.as_str())
-                    && !inbox.contains(name.to_ascii_lowercase().as_str())
-                {
-                    notable.push(name);
-                }
-            }
-        }
-        if notable.is_empty() {
-            return query_active_kernel_driver_services();
-        }
-        notable
-    }
+    rank_drivers(names)
 }
 
-/// Unelevated fallback for `loaded_third_party_drivers()` on Windows 11 builds where
-/// `EnumDeviceDrivers()` returns null base pointers: queries active `SERVICE_KERNEL_DRIVER`
-/// services via SCM (`OpenSCManagerW` + `EnumServicesStatusExW`) and filters inbox drivers.
-fn query_active_kernel_driver_services() -> Vec<String> {
-    let inbox: HashSet<&str> = [
-        "3ware",
-        "acpi",
-        "acpipagr",
-        "acpipmi",
-        "acpitime",
-        "adp80xx",
-        "afd",
-        "ahcache",
-        "amdk8",
-        "amdppm",
-        "appvstr",
-        "bam",
-        "basicdisplay",
-        "basicrender",
-        "bcmfn2",
-        "beep",
-        "bindflt",
-        "bowser",
-        "bthavrcptg",
-        "bthenum",
-        "bthhfenum",
-        "bthleenum",
-        "bthmini",
-        "bthmodem",
-        "bthpan",
-        "bthport",
-        "bthusb",
-        "buttonconverter",
-        "cad",
-        "cdfs",
-        "cdrom",
-        "cht4iscsi",
-        "cht4vbd",
-        "cimfs",
-        "circlass",
-        "cldflt",
-        "clfs",
-        "clipsp",
-        "cmbatt",
-        "cng",
-        "cnghwassist",
-        "compositebus",
-        "condrv",
-        "crashdmp",
-        "csc",
-        "dam",
-        "dfsc",
-        "disk",
-        "dmvsc",
-        "drmk",
-        "drmkaud",
-        "dxgkrnl",
-        "ebdrv",
-        "ehstorclass",
-        "ehstortcgdrv",
-        "errdev",
-        "exfat",
-        "fastfat",
-        "fdc",
-        "filecrypt",
-        "fileinfo",
-        "filetrace",
-        "flpydisk",
-        "fltmgr",
-        "fsdepends",
-        "fvevol",
-        "gencounter",
-        "genericusbfn",
-        "gpio_clx",
-        "gpioclx0101",
-        "gpuenergydrv",
-        "hdaudaddservice",
-        "hdaudbus",
-        "hidbatt",
-        "hidbth",
-        "hidi2c",
-        "hidinterrupt",
-        "hidirkbd",
-        "hidspi",
-        "hidusb",
-        "hp_samd",
-        "http",
-        "hvcrash",
-        "hvservice",
-        "hwnclx0101",
-        "i8042prt",
-        "intelide",
-        "intelpep",
-        "intelppm",
-        "iorate",
-        "ipfltdrv",
-        "ipmidrv",
-        "ipnat",
-        "ipt",
-        "isapnp",
-        "iscsiprt",
-        "itsas35i",
-        "kbdclass",
-        "kbdhid",
-        "kdnic",
-        "ksecdd",
-        "ksecpkg",
-        "ksthunk",
-        "lltdio",
-        "lsi_sas",
-        "lsi_sas2i",
-        "lsi_sas3i",
-        "lsi_sss",
-        "luafv",
-        "mausbhost",
-        "mausbip",
-        "megasas",
-        "megasas2i",
-        "megasas35i",
-        "megasr",
-        "microsoft_bluetooth_avrcptransport",
-        "mlx4_bus",
-        "mmcss",
-        "modem",
-        "monitor",
-        "mouclass",
-        "mouhid",
-        "mountmgr",
-        "mpsdrv",
-        "mrxsmb",
-        "mrxsmb20",
-        "msbridge",
-        "msfs",
-        "msgpiowin32",
-        "mshidkmdf",
-        "mshidumdf",
-        "msisadrv",
-        "mslldp",
-        "msquic",
-        "msrpc",
-        "mssmbios",
-        "mssecflt",
-        "mstape",
-        "mup",
-        "mvumis",
-        "nativewifip",
-        "ndis",
-        "ndiscap",
-        "ndisimplatform",
-        "ndistapi",
-        "ndisuio",
-        "ndisvirtualbus",
-        "ndiswan",
-        "ndiswanlegacy",
-        "ndproxy",
-        "ndu",
-        "netadaptercx",
-        "netbios",
-        "netbt",
-        "netvsc",
-        "npfs",
-        "npsvctrig",
-        "nsiproxy",
-        "ntfs",
-        "null",
-        "nvdimm",
-        "nvraid",
-        "nvstor",
-        "pacer",
-        "parport",
-        "partmgr",
-        "pci",
-        "pciide",
-        "pcmcia",
-        "pcw",
-        "pdc",
-        "peauth",
-        "percsas2i",
-        "percsas3i",
-        "pktmon",
-        "pmem",
-        "pnpmanager",
-        "portcls",
-        "processor",
-        "qwavedrv",
-        "rasacd",
-        "rasagilevpn",
-        "rasl2tp",
-        "raspppoe",
-        "raspptp",
-        "rassstp",
-        "rdbss",
-        "rdpbus",
-        "rdpdr",
-        "rdpvideominiport",
-        "rdyboost",
-        "refs",
-        "refsv1",
-        "rfcomm",
-        "rhproxy",
-        "rspndr",
-        "sbp2port",
-        "scfilter",
-        "scmbus",
-        "sdbus",
-        "sdfrd",
-        "sdstor",
-        "sercx",
-        "sercx2",
-        "serenum",
-        "serial",
-        "sermouse",
-        "sfloppy",
-        "sgrmagent",
-        "sisraid2",
-        "sisraid4",
-        "smartcard",
-        "smb",
-        "spaceport",
-        "spatialgraphfilter",
-        "spbcx",
-        "srv2",
-        "srvnet",
-        "stexstor",
-        "storahci",
-        "storflt",
-        "stornvme",
-        "storport",
-        "storqosflt",
-        "storufs",
-        "storvsc",
-        "swenum",
-        "synth3dvsc",
-        "tcpip",
-        "tcpip6",
-        "tcpipreg",
-        "tdx",
-        "terminpt",
-        "tpm",
-        "tsusbflt",
-        "tsusbhub",
-        "tunnel",
-        "uaspstor",
-        "ucm",
-        "ucmcx0101",
-        "ucmtcpcicx",
-        "ucmusbdevice",
-        "ucx01000",
-        "udecx",
-        "udfs",
-        "uefi",
-        "ufx01000",
-        "ufxchipidea",
-        "ufxsynopsys",
-        "umbus",
-        "umpass",
-        "urschipidea",
-        "urscx0101",
-        "urssynopsys",
-        "usbaudio",
-        "usbaudio2",
-        "usbccgp",
-        "usbcir",
-        "usbehci",
-        "usbhub",
-        "usbhub3",
-        "usbohci",
-        "usbprint",
-        "usbser",
-        "usbstor",
-        "usbuhci",
-        "usbvideo",
-        "usbxhci",
-        "vdrvroot",
-        "verifierext",
-        "vhdmp",
-        "vhf",
-        "vid",
-        "vmbus",
-        "vmbushid",
-        "vmgid",
-        "volmgr",
-        "volmgrx",
-        "volsnap",
-        "volume",
-        "vpci",
-        "vsmraid",
-        "vstxraid",
-        "vwifibus",
-        "vwififlt",
-        "vwifimp",
-        "wacompen",
-        "wanarp",
-        "wanarpv6",
-        "wcifs",
-        "wcnfs",
-        "wdboot",
-        "wdfilter",
-        "wdf01000",
-        "wdiwifi",
-        "wdnisdrv",
-        "werkernel",
-        "wfplwfs",
-        "wimfsf",
-        "wimmount",
-        "win32k",
-        "win32kbase",
-        "win32kfull",
-        "winhvr",
-        "winmad",
-        "winnat",
-        "winusb",
-        "winverbs",
-        "wmiacpi",
-        "wmilib",
-        "wof",
-        "wpdusb",
-        "wpprecorder",
-        "ws2ifsl",
-        "wudfpf",
-        "wudfrd",
-        "wudfwpdmtp",
-        "xboxgip",
-        "xinputhid",
-    ]
-    .into_iter()
-    .collect();
-
-    let mut raw_names = Vec::new();
-    unsafe {
-        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
-        if scm.is_null() {
-            return raw_names;
-        }
-        let mut bytes_needed: DWORD = 0;
-        let mut count: DWORD = 0;
-        let mut resume: DWORD = 0;
-        let _ = EnumServicesStatusExW(
-            scm,
-            SC_ENUM_PROCESS_INFO,
-            SERVICE_KERNEL_DRIVER,
-            SERVICE_ACTIVE,
-            null_mut(),
-            0,
-            &mut bytes_needed,
-            &mut count,
-            &mut resume,
-            null(),
-        );
-        if GetLastError() == ERROR_MORE_DATA && bytes_needed > 0 && bytes_needed < 4 * 1024 * 1024 {
-            let mut buf = vec![0u8; bytes_needed as usize];
-            resume = 0;
-            let ok = EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                SERVICE_KERNEL_DRIVER,
-                SERVICE_ACTIVE,
-                buf.as_mut_ptr(),
-                buf.len() as DWORD,
-                &mut bytes_needed,
-                &mut count,
-                &mut resume,
-                null(),
-            );
-            if ok != 0 && count > 0 {
-                let entries = std::slice::from_raw_parts(
-                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                    count as usize,
-                );
-                for entry in entries {
-                    if !entry.lpServiceName.is_null() {
-                        let name = wide_ptr_to_string(entry.lpServiceName);
-                        if !name.is_empty() {
-                            raw_names.push(name);
-                        }
-                    }
-                }
-            }
-        }
-        let _ = CloseServiceHandle(scm);
-    }
-
+/// Drop the drivers of Windows and sort the others by how likely they are to cause delays.
+pub fn rank_drivers(names: Vec<String>) -> Vec<String> {
+    const LIKELY: [&[&str]; 4] = [
+        &[
+            "nvlddmkm", "igfx", "igdkmd", "amdkmd", "amdwddmg", "atikmdag",
+        ],
+        &[
+            "netw", "netr", "e1", "e2", "rt6", "rtu", "rtwlan", "rtl", "kfe", "killer", "bcmw",
+            "athw", "mtk", "qcwlan", "aqnic",
+        ],
+        &["iastor", "secnvme", "rcraid", "amdraid", "asmt", "jraid"],
+        &[
+            "intc", "rtkv", "nvhda", "amdhda", "cirrus", "cxhda", "nahimic",
+        ],
+    ];
     let mut seen = HashSet::new();
-    let mut notable = Vec::new();
-    for name in raw_names {
-        let lower = name.to_ascii_lowercase();
-        if !inbox.contains(lower.as_str()) && seen.insert(lower) {
-            notable.push(name);
-        }
-    }
-
-    let is_priority = |s: &str| -> bool {
-        let l = s.to_ascii_lowercase();
-        [
-            "nv", "netw", "e2k", "rtk", "killer", "bd", "iastor", "intc", "igdk", "npcap", "ipf",
-            "acer", "radmin", "amdkmd", "amd",
-        ]
-        .iter()
-        .any(|p| l.contains(p))
-    };
-
-    notable.sort_by(|a, b| {
-        is_priority(b)
-            .cmp(&is_priority(a))
-            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
-    });
-    notable
-}
-
-// ── Dynamic NVML Loader (Zero Hard Link Dependency) ──────────────────────
-
-#[repr(C)]
-struct NvmlUtilization {
-    gpu: u32,
-    memory: u32,
-}
-
-#[repr(C)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct NvmlProcessInfo {
-    pid: u32,
-    usedGpuMemory: u64,
-    gpuInstanceId: u32,
-    computeInstanceId: u32,
-}
-
-type NvmlDevice = *mut core::ffi::c_void;
-
-/// Dynamically loaded NVIDIA Management Library (`nvml.dll`).
-pub struct NvmlClient {
-    _lib: libloading::Library,
-    device: NvmlDevice,
-    max_power_w: f64,
-    fn_shutdown: unsafe extern "C" fn() -> i32,
-    fn_get_util: unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> i32,
-    fn_get_power: unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32,
-    fn_get_temp: unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32,
-    fn_get_mem: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> i32,
-    fn_get_clock: unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32,
-    fn_get_throttle: Option<unsafe extern "C" fn(NvmlDevice, *mut u64) -> i32>,
-    fn_get_comp_procs:
-        Option<unsafe extern "C" fn(NvmlDevice, *mut u32, *mut NvmlProcessInfo) -> i32>,
-    fn_get_gfx_procs:
-        Option<unsafe extern "C" fn(NvmlDevice, *mut u32, *mut NvmlProcessInfo) -> i32>,
-}
-
-unsafe impl Send for NvmlClient {}
-unsafe impl Sync for NvmlClient {}
-
-#[derive(Debug, Clone, Copy)]
-pub struct NvmlTelemetry {
-    pub gpu_awake: f64,
-    pub gpu_util_pct: f64,
-    pub gpu_power_w: f64,
-    pub gpu_temp_c: f64,
-    pub gpu_vram_pct: f64,
-    pub gpu_clock_mhz: f64,
-    pub gpu_throttle: u64,
-}
-
-impl NvmlTelemetry {
-    pub fn absent() -> Self {
-        Self {
-            gpu_awake: f64::NAN,
-            gpu_util_pct: f64::NAN,
-            gpu_power_w: f64::NAN,
-            gpu_temp_c: f64::NAN,
-            gpu_vram_pct: f64::NAN,
-            gpu_clock_mhz: f64::NAN,
-            gpu_throttle: 0,
-        }
-    }
-
-    pub fn asleep() -> Self {
-        Self {
-            gpu_awake: 0.0,
-            gpu_util_pct: 0.0,
-            gpu_power_w: 0.0,
-            gpu_temp_c: f64::NAN,
-            gpu_vram_pct: 0.0,
-            gpu_clock_mhz: 0.0,
-            gpu_throttle: 0,
-        }
-    }
-}
-
-impl NvmlClient {
-    pub fn try_new() -> Option<Self> {
-        let sys32_nvml = system32_dir()?.join("nvml.dll");
-        unsafe {
-            let lib = libloading::Library::new(&sys32_nvml).ok()?;
-
-            let fn_init: unsafe extern "C" fn() -> i32 = *lib
-                .get(b"nvmlInit_v2\0")
-                .or_else(|_| lib.get(b"nvmlInit\0"))
-                .ok()?;
-            if fn_init() != 0 {
+    let mut ranked: Vec<(usize, String, String)> = names
+        .into_iter()
+        .filter_map(|name| {
+            let lower = name.to_ascii_lowercase();
+            if INBOX_DRIVERS.contains(&lower.as_str()) || !seen.insert(lower.clone()) {
                 return None;
             }
-
-            let fn_shutdown: unsafe extern "C" fn() -> i32 = *lib.get(b"nvmlShutdown\0").ok()?;
-            let fn_get_handle: unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32 = *lib
-                .get(b"nvmlDeviceGetHandleByIndex_v2\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetHandleByIndex\0"))
-                .ok()?;
-
-            let mut device: NvmlDevice = null_mut();
-            if fn_get_handle(0, &mut device) != 0 || device.is_null() {
-                let _ = fn_shutdown();
-                return None;
-            }
-
-            let max_power_w = lib
-                .get::<unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32>(
-                    b"nvmlDeviceGetEnforcedPowerLimit\0",
-                )
-                .ok()
-                .and_then(|f| {
-                    let mut mw: u32 = 0;
-                    if f(device, &mut mw) == 0 && mw > 0 {
-                        Some((mw as f64) / 1000.0 * 1.5)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(375.0);
-
-            let fn_get_util = *lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;
-            let fn_get_power = *lib.get(b"nvmlDeviceGetPowerUsage\0").ok()?;
-            let fn_get_temp = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
-            let fn_get_mem = *lib.get(b"nvmlDeviceGetMemoryInfo\0").ok()?;
-            let fn_get_clock = *lib.get(b"nvmlDeviceGetClockInfo\0").ok()?;
-            let fn_get_throttle = lib
-                .get(b"nvmlDeviceGetCurrentClocksEventReasons\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetCurrentClocksThrottleReasons\0"))
-                .ok()
-                .map(|s| *s);
-
-            // Only `_v2` and `_v3` fill `NvmlProcessInfo`; the unversioned export uses an older,
-            // smaller struct.
-            let fn_get_comp_procs = lib
-                .get(b"nvmlDeviceGetComputeRunningProcesses_v3\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetComputeRunningProcesses_v2\0"))
-                .ok()
-                .map(|s| *s);
-            let fn_get_gfx_procs = lib
-                .get(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")
-                .or_else(|_| lib.get(b"nvmlDeviceGetGraphicsRunningProcesses_v2\0"))
-                .ok()
-                .map(|s| *s);
-
-            Some(Self {
-                _lib: lib,
-                device,
-                max_power_w,
-                fn_shutdown,
-                fn_get_util,
-                fn_get_power,
-                fn_get_temp,
-                fn_get_mem,
-                fn_get_clock,
-                fn_get_throttle,
-                fn_get_comp_procs,
-                fn_get_gfx_procs,
-            })
-        }
-    }
-
-    pub fn client_pids(&self) -> Vec<u32> {
-        let mut pids = HashSet::new();
-        for func in [self.fn_get_comp_procs, self.fn_get_gfx_procs]
-            .into_iter()
-            .flatten()
-        {
-            unsafe {
-                let mut count: u32 = 64;
-                let mut buf = vec![NvmlProcessInfo::default(); 64];
-                let rc = func(self.device, &mut count, buf.as_mut_ptr());
-                if rc == 0 && count > 0 {
-                    for p in &buf[..(count as usize).min(buf.len())] {
-                        if p.pid != 0 {
-                            pids.insert(p.pid);
-                        }
-                    }
-                }
-            }
-        }
-        pids.into_iter().collect()
-    }
-
-    pub fn query_telemetry(&self) -> NvmlTelemetry {
-        unsafe {
-            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-            if (self.fn_get_util)(self.device, &mut util) != 0 {
-                return NvmlTelemetry::asleep();
-            }
-            let mut mw: u32 = 0;
-            let raw_power_w = if (self.fn_get_power)(self.device, &mut mw) == 0 {
-                (mw as f64) / 1000.0
-            } else {
-                f64::NAN
-            };
-            let power_w =
-                if raw_power_w.is_finite() && (0.0..=self.max_power_w).contains(&raw_power_w) {
-                    raw_power_w
-                } else {
-                    f64::NAN
-                };
-            let mut temp: u32 = 0;
-            let raw_temp_c = if (self.fn_get_temp)(self.device, 0, &mut temp) == 0 {
-                temp as f64
-            } else {
-                f64::NAN
-            };
-            let temp_c = if raw_temp_c.is_finite() && (1.0..=125.0).contains(&raw_temp_c) {
-                raw_temp_c
-            } else {
-                f64::NAN
-            };
-            let mut mem = NvmlMemory {
-                total: 0,
-                free: 0,
-                used: 0,
-            };
-            let vram_pct = if (self.fn_get_mem)(self.device, &mut mem) == 0 && mem.total > 0 {
-                (mem.used as f64) / (mem.total as f64) * 100.0
-            } else {
-                f64::NAN
-            };
-            let mut clk: u32 = 0;
-            let clock_mhz = if (self.fn_get_clock)(self.device, 0, &mut clk) == 0 {
-                clk as f64
-            } else {
-                f64::NAN
-            };
-            let mut throttle: u64 = 0;
-            if let Some(f_thr) = self.fn_get_throttle {
-                let _ = f_thr(self.device, &mut throttle);
-            }
-            NvmlTelemetry {
-                gpu_awake: 1.0,
-                gpu_util_pct: (util.gpu.min(100)) as f64,
-                gpu_power_w: power_w,
-                gpu_temp_c: temp_c,
-                gpu_vram_pct: vram_pct,
-                gpu_clock_mhz: clock_mhz,
-                gpu_throttle: throttle,
-            }
-        }
-    }
+            let rank = LIKELY
+                .iter()
+                .position(|kind| kind.iter().any(|p| lower.starts_with(p)))
+                .unwrap_or(LIKELY.len());
+            Some((rank, lower, name))
+        })
+        .collect();
+    ranked.sort();
+    ranked.into_iter().map(|(_, _, name)| name).collect()
 }
 
-impl Drop for NvmlClient {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = (self.fn_shutdown)();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetThreadPriority(hThread: HANDLE) -> i32;
+        fn GetThreadInformation(
+            hThread: HANDLE,
+            ThreadInformationClass: u32,
+            ThreadInformation: *mut core::ffi::c_void,
+            ThreadInformationSize: DWORD,
+        ) -> BOOL;
+    }
+
+    /// Priority of a new thread after `set`, and whether it runs in efficiency mode.
+    fn after(set: fn() -> bool) -> (i32, bool) {
+        let thread = std::thread::spawn(move || unsafe {
+            assert!(set(), "Windows refused the settings");
+            let mut state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            let ok = GetThreadInformation(
+                GetCurrentThread(),
+                THREAD_POWER_THROTTLING,
+                std::ptr::addr_of_mut!(state).cast(),
+                size_of::<THREAD_POWER_THROTTLING_STATE>() as DWORD,
+            );
+            assert_ne!(ok, 0);
+            let eco = state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED != 0;
+            (GetThreadPriority(GetCurrentThread()), eco)
+        });
+        thread.join().unwrap()
+    }
+
+    #[test]
+    fn threads_get_the_priority_and_efficiency_they_ask_for() {
+        assert_eq!(after(set_sampler_priority), (1, true));
+        assert_eq!(after(set_background_priority), (-1, true));
+        assert_eq!(after(boost_current_thread), (2, false));
+    }
+
+    /// A web page chooses the title of the browser window, and `resmon report` prints it.
+    #[test]
+    fn text_from_other_programs_cannot_control_the_terminal() {
+        let clean = |text: &str| foreign_text(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(clean("Résumé – 日本 🙂.docx"), "Résumé – 日本 🙂.docx");
+        assert_eq!(clean("\u{1b}]52;c;aGk=\u{7}Shop"), " ]52;c;aGk= Shop");
+        assert_eq!(clean("a\u{9b}2Jb\r\nc\td"), "a 2Jb  c d");
+        assert_eq!(clean("photo\u{202e}gpj.exe"), "photo gpj.exe");
+        assert_eq!(clean(""), "");
+    }
+
+    #[test]
+    fn clock_times_are_added_up_over_all_processors() {
+        // Two processors, each with one time at 0% and one at 255%.
+        let mut raw = Vec::new();
+        for n in [2u32, 12, 52] {
+            raw.extend(n.to_le_bytes());
         }
+        for (cpu, slow, fast) in [(0u32, 100u64, 300u64), (1, 1000, 0)] {
+            raw.extend(cpu.to_le_bytes());
+            raw.extend(2u32.to_le_bytes());
+            for (time, pct) in [(slow, 0u64), (fast, 255)] {
+                raw.extend(time.to_le_bytes());
+                raw.extend(pct.to_le_bytes());
+            }
+        }
+        let expected = ClockTicks {
+            busy: 1400,
+            busy_x_pct: 300 * 255,
+        };
+        assert_eq!(parse_clock_ticks(&raw), Some(expected));
+        for len in 0..raw.len() - 8 {
+            assert_eq!(parse_clock_ticks(&raw[..len]), None, "{len}");
+        }
+    }
+
+    #[test]
+    fn drivers_that_cause_delays_most_often_come_first() {
+        let names = [
+            "zebra", "RTKVHD64", "WinUSB", "Netwtw14", "NVLDDMKM", "nvlddmkm", "abc",
+        ];
+        assert_eq!(
+            rank_drivers(names.map(String::from).to_vec()),
+            ["NVLDDMKM", "Netwtw14", "RTKVHD64", "abc", "zebra"]
+        );
     }
 }

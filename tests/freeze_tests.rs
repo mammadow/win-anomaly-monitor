@@ -1,6 +1,7 @@
 //! UI freezes: which cause is named, and how freezes that belong together become one event.
 
 use resmon::config::MonitorConfig;
+use resmon::devlog::{DeviceClass, DeviceError};
 use resmon::events::Event;
 use resmon::features::MetricMap;
 use resmon::hangcapture::evidence;
@@ -252,6 +253,39 @@ fn evidence_follows_the_wait_chain_to_its_owner() {
     assert_eq!(code, "waiting_on_own_thread");
 }
 
+#[test]
+fn a_device_error_at_the_same_time_is_the_cause() {
+    let error = |class: DeviceClass, ts: f64| DeviceError {
+        ts,
+        class,
+        key: "device".to_string(),
+        device: "Disk 1".to_string(),
+        what: "reading or writing failed",
+        severity: "warning",
+        record: "disk 51".to_string(),
+    };
+    let cause = |e: DeviceError| {
+        let mut mon = ReplayMonitor::new(MonitorConfig::default());
+        let mut rule = UiFreeze::new();
+        rule.on_sample(&mut mon, &sample(100.5, &[]), 100.5);
+        rule.on_device_errors(&[e]);
+        rule.on_freezes(&mut mon, &[app(100.0, 3.0)], &[], 104.0);
+        mon.events.events.remove(0)
+    };
+    let ev = cause(error(DeviceClass::Disk, 101.0));
+    assert_eq!(ev.details["cause"], json!("disk_error"));
+    assert!(ev.title.contains("Disk 1: reading"), "{}", ev.title);
+    let ev = cause(error(DeviceClass::Graphics, 101.0));
+    assert_eq!(ev.details["cause"], json!("gpu_driver_reset"));
+    let ev = cause(error(DeviceClass::Disk, 40.0));
+    assert_ne!(ev.details["cause"], json!("disk_error"), "a minute before");
+    let ev = cause(error(DeviceClass::Network, 101.0));
+    assert!(
+        !ev.title.contains("reading"),
+        "a window does not wait for the network adapter"
+    );
+}
+
 // ── Incidents ────────────────────────────────────────────────────────────
 
 #[test]
@@ -304,6 +338,27 @@ fn separate_freezes_stay_separate_events() {
         mon.events.events[0].ts_end, 102.0,
         "ends when the window came back"
     );
+}
+
+/// The probe can report the end of one freeze and the start of the next at the same time.
+#[test]
+fn a_freeze_that_follows_another_is_reported_once() {
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    let mut rule = UiFreeze::new();
+    let (first, second) = (app(100.0, 4.0), app(110.0, 3.0));
+    rule.on_freezes(&mut mon, &[], std::slice::from_ref(&first), 103.0);
+    rule.on_freezes(&mut mon, &[first], &[app(110.0, 1.0)], 111.0);
+    rule.on_freezes(&mut mon, &[second], &[], 113.5);
+    rule.on_freezes(&mut mon, &[], &[], 130.0);
+
+    let times: Vec<(f64, f64)> = mon
+        .events
+        .events
+        .iter()
+        .map(|e| (e.ts_start, e.ts_end))
+        .collect();
+    assert_eq!(times, [(100.0, 104.0), (110.0, 113.0)]);
+    assert!(mon.events.events.iter().all(|e| !e.is_open));
 }
 
 #[test]

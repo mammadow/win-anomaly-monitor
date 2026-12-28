@@ -121,6 +121,8 @@ pub struct ReplayMonitor {
     pub cfg: MonitorConfig,
     pub model: Option<AnomalyModel>,
     pub events: RecordingEvents,
+    /// What programs are doing, as [`MonitorContext::activity`] returns it.
+    pub activity: Value,
 }
 
 impl ReplayMonitor {
@@ -129,8 +131,20 @@ impl ReplayMonitor {
             cfg,
             model: None,
             events: RecordingEvents::default(),
+            activity: no_activity(),
         }
     }
+}
+
+fn no_activity() -> Value {
+    json!({
+        "top_cpu": [],
+        "top_io": [],
+        "top_memory": [],
+        "gpu_clients": [],
+        "foreground": null,
+        "user_idle": false,
+    })
 }
 
 impl MonitorContext for ReplayMonitor {
@@ -143,14 +157,7 @@ impl MonitorContext for ReplayMonitor {
     }
 
     fn activity(&self, _since: f64) -> Value {
-        json!({
-            "top_cpu": [],
-            "top_io": [],
-            "top_memory": [],
-            "gpu_clients": [],
-            "foreground": null,
-            "user_idle": false,
-        })
+        self.activity.clone()
     }
 
     fn cpu_seconds(&self, _pid: u32) -> Option<f64> {
@@ -296,14 +303,7 @@ impl<'a> MonitorContext for SharedModelContext<'a> {
     }
 
     fn activity(&self, _since: f64) -> Value {
-        json!({
-            "top_cpu": [],
-            "top_io": [],
-            "top_memory": [],
-            "gpu_clients": [],
-            "foreground": null,
-            "user_idle": false,
-        })
+        no_activity()
     }
 
     fn cpu_seconds(&self, _pid: u32) -> Option<f64> {

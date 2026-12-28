@@ -344,12 +344,13 @@ fn directional_excess(
     (sum_dist / k_f, mean_ex)
 }
 
-fn pct_str(share: f64) -> String {
-    let p = share * 100.0;
-    if p >= 99.9 || p <= 0.1 {
-        format!("{:.2}%", p)
-    } else {
+/// A share in percent, never rounded up to all or down to nothing.
+pub fn pct_str(share: f64) -> String {
+    let p = (share * 100.0).clamp(0.01, 99.99);
+    if (0.1..99.9).contains(&p) {
         format!("{:.1}%", p)
+    } else {
+        format!("{:.2}%", p)
     }
 }
 
@@ -488,17 +489,18 @@ impl AnomalyModel {
             let col = &self.feature_sorted[j];
             let v = x[j] as f32;
             let where_str = if f.unit == "state" {
-                let match_cnt = col.iter().filter(|&&c| (c - v).abs() < 0.25).count();
-                format!(
-                    "only {} of history",
-                    pct_str((match_cnt as f64) / (n as f64))
-                )
+                match col.iter().filter(|&&c| (c - v).abs() < 0.25).count() {
+                    0 => "never before".to_string(),
+                    seen => format!("only {} of history", pct_str(seen as f64 / n as f64)),
+                }
             } else {
-                let pos = col.partition_point(|&c| c < v);
-                format!(
-                    "higher than {} of history",
-                    pct_str((pos as f64) / (n as f64))
-                )
+                match col.partition_point(|&c| c < v) {
+                    lower if lower >= n => "higher than ever before".to_string(),
+                    lower => format!(
+                        "higher than {} of history",
+                        pct_str(lower as f64 / n as f64)
+                    ),
+                }
             };
 
             let val_json = if value.is_finite() {
@@ -769,7 +771,21 @@ pub fn fit_model(
     }
 }
 
-/// Fits an `AnomalyModel` on a background thread so 1 Hz sampling never stalls.
+/// Threads for training in the background. More of them would finish sooner, but this PC has
+/// other things to do.
+fn training_pool() -> Option<rayon::ThreadPool> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    rayon::ThreadPoolBuilder::new()
+        .num_threads((cpus / 4).clamp(1, 4))
+        .thread_name(|i| format!("train-{}", i))
+        .start_handler(|_| {
+            let _ = crate::winapi::set_background_priority();
+        })
+        .build()
+        .ok()
+}
+
+/// Fits an `AnomalyModel` on background threads so 1 Hz sampling never stalls.
 pub struct Trainer {
     pub model_path: PathBuf,
     handle: Option<JoinHandle<()>>,
@@ -802,11 +818,14 @@ impl Trainer {
         let path = self.model_path.clone();
         let res_slot = Arc::clone(&self.result);
         self.handle = Some(std::thread::spawn(move || {
-            let _ = crate::winapi::set_current_thread_eco_qos();
+            let _ = crate::winapi::set_background_priority();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let data = load()?;
-                let (ts, raw) = data;
-                let model = fit_model(&raw, Some(&ts), alert_quantile, window_sec, K_NEIGHBOURS);
+                let (ts, raw) = load()?;
+                let fit = || fit_model(&raw, Some(&ts), alert_quantile, window_sec, K_NEIGHBOURS);
+                let model = match training_pool() {
+                    Some(pool) => pool.install(fit),
+                    None => fit(),
+                };
                 let _ = model.save(&path);
                 Some(model)
             }));

@@ -414,7 +414,7 @@ impl PortExhaustion {
                 refused_udp,
             });
             if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(now - start);
+                let (sev, title, details) = self.describe(now - start, threshold);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
                         es.update(ev, now, Some(&title), Some(sev), Some(details), true)
@@ -426,13 +426,13 @@ impl PortExhaustion {
                     self.raise_peak(earlier);
                 }
                 let start = self.state.effective_start(since);
-                let (sev, title, details) = self.describe(now - start);
+                let (sev, title, details) = self.describe(now - start, threshold);
                 self.state
                     .open_or_reopen(ctx, "port_exhaustion", sev, &title, since, now, details);
             }
         } else if pct < threshold * Self::CLEAR_FACTOR && !refused_lately {
             if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(now - start);
+                let (sev, title, details) = self.describe(now - start, threshold);
                 self.last_closed_peak = self.peak.clone();
                 self.state.close_episode(ctx, now, &title, sev, details);
             }
@@ -450,14 +450,17 @@ impl PortExhaustion {
         }
     }
 
-    fn describe(&self, duration: f64) -> (&'static str, String, Value) {
+    fn describe(&self, duration: f64, threshold: f64) -> (&'static str, String, Value) {
         let Peak {
             usage,
             holders,
             refused_tcp,
             refused_udp,
         } = &self.peak;
-        let refused = refused_tcp + refused_udp > 0;
+        let refused = refused_tcp + refused_udp;
+        // Windows does refuse single requests while nearly all ports are free. Something may
+        // have taken them for a moment, but whoever holds ports now has nothing to do with it.
+        let shortage = usage.percent() >= threshold;
         let udp_first = match (*refused_tcp > 0, *refused_udp > 0) {
             (true, false) => false,
             (false, true) => true,
@@ -487,10 +490,19 @@ impl PortExhaustion {
         } else {
             String::new()
         };
-        let title = if refused {
+        let title = if refused > 0 && shortage {
             format!(
                 "Windows had no free {} port left for a program; {} shortly after{}",
                 protocol, in_use, most
+            )
+        } else if refused > 0 {
+            let times = match refused {
+                1 => "once".to_string(),
+                n => format!("{} times", n),
+            };
+            format!(
+                "Windows refused a program a {} port {}, although only {} shortly after",
+                protocol, times, in_use
             )
         } else {
             format!(
@@ -502,7 +514,7 @@ impl PortExhaustion {
                 most
             )
         };
-        let severity = if refused || usage.percent() >= Self::CRITICAL_PCT {
+        let severity = if (refused > 0 && shortage) || usage.percent() >= Self::CRITICAL_PCT {
             "critical"
         } else {
             "warning"

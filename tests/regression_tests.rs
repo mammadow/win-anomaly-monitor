@@ -1,17 +1,25 @@
 //! Regression tests: each one covers a bug that once reached a release.
 
+use resmon::cli::cmd_reset;
 use resmon::config::{known_fields, load_config, load_config_with_warnings, MonitorConfig};
-use resmon::detector::{fit_model, K_NEIGHBOURS};
+use resmon::detector::{fit_model, pct_str, K_NEIGHBOURS};
 use resmon::diagnostics::{
-    audit_system_health, build_event_context, match_question_events, offline_explain_event,
+    ask_question, audit_system_health, build_event_context, match_question_events,
+    offline_explain_event, summarise_samples,
 };
-use resmon::engine::InstanceLock;
+use resmon::engine::{classify_gap, gpu_clients_by_name, next_beat, Gap, InstanceLock};
 use resmon::events::{EventManager, EventSink, LiveEventSink};
-use resmon::features::{get_metric, MetricMap, ML_FEATURES, NUM_FEATURES};
+use resmon::features::{get_metric, MetricMap, WindowAggregator, ML_FEATURES, NUM_FEATURES};
+use resmon::network::{adapters, traffic_between};
+use resmon::processes::ProcStats;
 use resmon::replay::ReplayMonitor;
-use resmon::rules::{AnomalyEpisodes, UiFreeze, UploadBurst};
-use resmon::sampler::unix_now;
+use resmon::rules::{
+    summarize_rates, AnomalyEpisodes, BackgroundCpu, GpuAwakeOnBattery, MemoryPressure, UiFreeze,
+    UploadBurst,
+};
+use resmon::sampler::{clock_pct, unix_now, CpuLoad};
 use resmon::storage::{EventRecord, Storage};
+use resmon::winapi::{ClockTicks, CoreTickTimes, NetCounters};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +73,322 @@ fn kinds(events: &[EventRecord], question: &str) -> Vec<String> {
         .collect()
 }
 
+// ── Sampling ─────────────────────────────────────────────────────────────
+
+#[test]
+fn a_busy_pc_is_not_taken_for_a_sleeping_one() {
+    // Seconds since the start, with and without sleep.
+    let before = Some((1000.0, 900.0));
+    let gap = |wall: f64, up: f64, awake: f64| {
+        classify_gap(wall, 30.0, before, (1000.0 + up, 900.0 + awake))
+    };
+    assert_eq!(gap(1.0, 1.0, 1.0), None);
+    assert_eq!(gap(9.0, 9.0, 9.0), None);
+    assert_eq!(gap(45.0, 45.0, 45.0), Some(Gap::Stalled(45.0)));
+    assert_eq!(gap(3.0, 3.0, 0.5), Some(Gap::Slept(2.5)), "modern standby");
+    assert_eq!(gap(3600.0, 3600.0, 2.0), Some(Gap::Slept(3598.0)));
+    assert_eq!(gap(3601.0, 1.0, 1.0), Some(Gap::ClockForward(3600.0)));
+    let unknown = classify_gap(45.0, 30.0, None, (1000.0, 900.0));
+    assert_eq!(unknown, Some(Gap::Slept(45.0)));
+}
+
+/// Two samples a few milliseconds apart once showed 2.7 GB/s of network traffic.
+#[test]
+fn a_late_sample_is_not_followed_by_a_burst() {
+    for (started, now, expected) in [
+        (10.0, 10.01, 11.0),
+        (10.3, 10.31, 11.0),
+        (10.7, 10.71, 12.0),
+        (10.0, 10.99, 11.0),
+        (10.0, 15.4, 16.0),
+        (100.0, 100.1, 101.0),
+    ] {
+        let next = next_beat(10.0, started, now, 1.0);
+        assert!((next - expected).abs() < 1e-9, "{started} {now}: {next}");
+        assert!(next - started >= 0.5);
+    }
+}
+
+#[test]
+fn a_quiet_core_is_not_fully_busy() {
+    let core = |idle: i64, kernel: i64| CoreTickTimes {
+        idle,
+        kernel,
+        ..CoreTickTimes::default()
+    };
+    let start = [core(0, 0); 2];
+    // Windows updated the first core only once in this second.
+    let quiet = [core(0, 156_250), core(10_000_000, 10_000_000)];
+    let load = CpuLoad::between(&start, &quiet, 1.0);
+    assert!((load.busiest_core - 1.5625).abs() < 1e-6, "{load:?}");
+    // Counters that catch up on two seconds do not make 200%.
+    let late = [core(0, 20_000_000), core(20_000_000, 20_000_000)];
+    let load = CpuLoad::between(&start, &late, 1.0);
+    assert_eq!((load.busiest_core, load.total), (100.0, 50.0));
+    assert!(CpuLoad::between(&start[..1], &quiet, 1.0).total.is_nan());
+}
+
+/// The nominal clock was shown before: the same number whatever the processor did.
+#[test]
+fn the_clock_is_an_average_over_the_time_the_processor_worked() {
+    let ticks = |busy: u64, busy_x_pct: u64| ClockTicks { busy, busy_x_pct };
+    let start = ticks(1_000_000, 90_000_000);
+    // 300 ms at 200% and 100 ms at 40% of the base clock.
+    let later = ticks(1_400_000, 90_000_000 + 60_000_000 + 4_000_000);
+    assert_eq!(clock_pct(&start, &later), 160.0);
+    assert!(clock_pct(&start, &start).is_nan(), "nothing was running");
+}
+
+#[test]
+fn only_new_traffic_of_known_adapters_counts() {
+    let link = |luid: u64, hardware: bool, sent: u64, received: u64| NetCounters {
+        luid,
+        hardware,
+        sent,
+        received,
+    };
+    let before = [link(1, true, 100, 1000), link(2, false, 50, 500)];
+    // The VPN (2) sends through the adapter (1).
+    let now = adapters(vec![link(1, true, 160, 1600), link(2, false, 90, 900)]);
+    assert_eq!(traffic_between(&before, &now), (60, 600));
+    let vpn_only = adapters(vec![link(2, false, 90, 900)]);
+    assert_eq!(traffic_between(&before, &vpn_only), (40, 400));
+    // A dock was connected, and the Wi-Fi driver restarted.
+    let changed = [link(1, true, 5, 5), link(3, true, 9_000_000, 9_000_000)];
+    assert_eq!(traffic_between(&before, &changed), (0, 0));
+}
+
+#[test]
+fn windows_are_built_at_every_sampling_rate() {
+    let feed = |interval: f64, times: &[f64]| {
+        let mut windows = WindowAggregator::new(10, interval);
+        let samples = times
+            .iter()
+            .map(|&ts| metrics(&[("ts", ts), ("cpu_pct", 5.0)]));
+        samples.filter_map(|s| windows.add(s)).count()
+    };
+    assert_eq!(feed(5.0, &[100.0, 105.0, 110.0, 115.0, 120.0]), 2);
+    assert_eq!(feed(10.0, &[100.0, 110.0, 120.0]), 2);
+    let sparse = [100.0, 101.0, 102.0, 110.0];
+    assert_eq!(feed(1.0, &sparse), 0, "three of ten samples are too few");
+}
+
+#[test]
+fn processes_with_the_same_name_are_one_gpu_client() {
+    let clients = [
+        ("chrome.exe", Some(3.0)),
+        ("python.exe [train.py]", Some(40.0)),
+        ("chrome.exe", None),
+        ("python.exe [train.py]", Some(35.4)),
+        ("dwm.exe", None),
+    ];
+    let list = gpu_clients_by_name(clients.into_iter().map(|(n, l)| (n.to_string(), l)));
+    assert_eq!(
+        json!(list),
+        json!([
+            {"name": "python.exe [train.py]", "sm_util_pct": 75.0},
+            {"name": "chrome.exe", "sm_util_pct": 3.0},
+            {"name": "dwm.exe", "sm_util_pct": null},
+        ])
+    );
+}
+
 // ── Rules ────────────────────────────────────────────────────────────────
+
+/// Once the event ends, memory is free again and the largest programs may be gone.
+#[test]
+fn memory_pressure_describes_its_peak() {
+    let mut mon = ReplayMonitor::new(MonitorConfig {
+        memory_sustain_sec: 5.0,
+        ..MonitorConfig::default()
+    });
+    let mut rule = MemoryPressure::default();
+    for (ts, ram, commit, largest) in [
+        (100.0, 60.0, 91.0, "early.exe"),
+        (110.0, 88.0, 95.0, "hungry.exe"),
+        (120.0, 70.0, 91.0, "late.exe"),
+        (130.0, 40.0, 45.0, "calm.exe"),
+    ] {
+        mon.activity["top_memory"] = json!([{"name": largest, "private_mb": 9000}]);
+        mon.activity["memory"] = json!({"ram_gb": 31.7, "page_file_gb": 16.0});
+        let sample = metrics(&[("ram_pct", ram), ("commit_pct", commit)]);
+        rule.on_sample(&mut mon, &sample, ts);
+    }
+    assert_eq!(mon.events.events.len(), 1);
+    let ev = &mon.events.events[0];
+    assert!(!ev.is_open);
+    assert!(ev.title.contains("RAM 88%, commit 95%"), "{}", ev.title);
+    assert!(ev.title.contains("hungry.exe (9000 MB)"), "{}", ev.title);
+    assert_eq!(ev.details["peak_pct"], json!(95.0));
+    assert_eq!(ev.details["top_memory"][0]["name"], json!("hungry.exe"));
+    assert_eq!(ev.details["page_file_gb"], json!(16.0));
+}
+
+#[test]
+fn a_nearly_exhausted_commit_limit_is_urgent() {
+    let alert_after = |commit: f64| {
+        let mut mon = ReplayMonitor::new(MonitorConfig::default());
+        let mut rule = MemoryPressure::default();
+        let sample = metrics(&[("ram_pct", 60.0), ("commit_pct", commit)]);
+        (0..600).find(|&sec| {
+            rule.on_sample(&mut mon, &sample, 1000.0 + f64::from(sec));
+            !mon.events.events.is_empty()
+        })
+    };
+    assert_eq!(alert_after(98.0), Some(10));
+    let usual = MonitorConfig::default().memory_sustain_sec;
+    assert_eq!(alert_after(93.0).map(f64::from), Some(usual));
+}
+
+/// The event ends when the GPU falls asleep, and then nothing uses it anymore.
+#[test]
+fn a_gpu_awake_on_battery_keeps_its_users() {
+    let mut mon = ReplayMonitor::new(MonitorConfig {
+        gpu_battery_wake_sustain_sec: 5.0,
+        ..MonitorConfig::default()
+    });
+    let mut rule = GpuAwakeOnBattery::default();
+    let awake = metrics(&[
+        ("on_ac", 0.0),
+        ("gpu_awake", 1.0),
+        ("gpu_util_pct", 0.0),
+        ("gpu_power_w", 12.0),
+    ]);
+    mon.activity["gpu_clients"] = json!([{"name": "player.exe", "sm_util_pct": 2.0}]);
+    for ts in 100..110 {
+        rule.on_sample(&mut mon, &awake, f64::from(ts));
+    }
+    mon.activity["gpu_clients"] = json!([]);
+    let asleep = metrics(&[("on_ac", 0.0), ("gpu_awake", 0.0), ("gpu_power_w", 0.0)]);
+    rule.on_sample(&mut mon, &asleep, 110.0);
+
+    let ev = &mon.events.events[0];
+    assert!(!ev.is_open);
+    assert!(ev.title.contains("~12 W"), "{}", ev.title);
+    assert!(ev.title.contains("player.exe"), "{}", ev.title);
+    assert_eq!(ev.details["gpu_power_w"], json!(12.0));
+}
+
+fn process(pid: u32, name: &str, cores: f64) -> ProcStats {
+    ProcStats {
+        key: (pid, 1),
+        name: name.to_string(),
+        base_name: name.split(" [").next().unwrap_or(name).to_string(),
+        cpu_cores: cores,
+        cpu_pct: cores,
+        read_bps: 0.0,
+        write_bps: 0.0,
+        other_bps: 0.0,
+        hard_faults_ps: 0.0,
+        private_bytes: 0,
+        working_set: 0,
+        threads: 1,
+        handles: 1,
+        foreground: false,
+    }
+}
+
+/// Sweep `processes` for as long as background load has to last, and return the events.
+fn background_events(processes: &[ProcStats], gpu_clients: serde_json::Value) -> Vec<String> {
+    let mut mon = ReplayMonitor::new(MonitorConfig::default());
+    mon.activity["gpu_clients"] = gpu_clients;
+    let mut rule = BackgroundCpu::new();
+    let step = mon.cfg.process_interval_sec;
+    let sweeps = (mon.cfg.background_cpu_sustain_sec / step) as i32 + 2;
+    for i in 0..sweeps {
+        rule.on_sweep(&mut mon, processes, 1000.0 + f64::from(i) * step);
+    }
+    mon.events.events.into_iter().map(|e| e.title).collect()
+}
+
+#[test]
+fn a_pool_of_small_workers_is_one_background_load() {
+    let limit = MonitorConfig::default().background_cpu_cores;
+    let pool: Vec<ProcStats> = (0..8)
+        .map(|i| process(100 + i, "python.exe [batch.py]", limit / 4.0))
+        .collect();
+    let titles = background_events(&pool, json!([]));
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    assert!(
+        titles[0].starts_with("python.exe [batch.py] "),
+        "{titles:?}"
+    );
+    assert!(titles[0].ends_with("(8 processes)"), "{titles:?}");
+    assert!(background_events(&pool[..2], json!([])).is_empty());
+}
+
+#[test]
+fn an_idle_gpu_client_can_still_be_a_background_load() {
+    let limit = MonitorConfig::default().background_cpu_cores;
+    let busy = [process(100, "helper.exe", limit * 2.0)];
+    let gpu = |load: serde_json::Value| json!([{"name": "helper.exe", "sm_util_pct": load}]);
+    assert_eq!(background_events(&busy, gpu(json!(0.0))).len(), 1);
+    assert!(background_events(&busy, gpu(json!(30.0))).is_empty());
+    assert!(background_events(&busy, gpu(json!(null))).is_empty());
+}
+
+#[test]
+fn an_upload_is_counted_across_a_missing_minute() {
+    let mut mon = ReplayMonitor::new(MonitorConfig {
+        net_upload_sustain_sec: 5.0,
+        ..MonitorConfig::default()
+    });
+    let mut rule = UploadBurst::default();
+    let sent = metrics(&[("net_sent_bps", 10.0 * MB)]);
+    for ts in [1000.0, 1001.0, 1061.0, 1062.0] {
+        rule.on_sample(&mut mon, &sent, ts);
+    }
+    let total = mon.events.events[0].details["total_mb"].as_f64().unwrap();
+    assert!((620.0..=640.0).contains(&total), "{total} MB");
+}
+
+#[test]
+fn an_unknown_network_rate_does_not_end_an_upload() {
+    let mut mon = ReplayMonitor::new(MonitorConfig {
+        net_upload_sustain_sec: 20.0,
+        ..MonitorConfig::default()
+    });
+    let mut rule = UploadBurst::default();
+    // The network driver only answers every third time.
+    for i in 0..=30 {
+        let rate = if i % 3 == 0 { 10.0 * MB } else { f64::NAN };
+        rule.on_sample(
+            &mut mon,
+            &metrics(&[("net_sent_bps", rate)]),
+            1000.0 + f64::from(i),
+        );
+    }
+    assert_eq!(mon.events.events.len(), 1);
+    let total = mon.events.events[0].details["total_mb"].as_f64().unwrap();
+    assert!((300.0..=320.0).contains(&total), "{total} MB");
+}
+
+#[test]
+fn nothing_is_rarer_than_all_of_history() {
+    for (share, expected) in [
+        (1.0, "99.99%"),
+        (0.99999, "99.99%"),
+        (0.9995, "99.95%"),
+        (0.5, "50.0%"),
+        (0.0005, "0.05%"),
+        (0.0, "0.01%"),
+    ] {
+        assert_eq!(pct_str(share), expected);
+    }
+    let history: Vec<[f64; NUM_FEATURES]> = (0..400)
+        .map(|i| {
+            let mut row = [0.0; NUM_FEATURES];
+            row[0] = 10.0 + f64::from(i % 17) * 0.3;
+            row
+        })
+        .collect();
+    let model = fit_model(&history, None, 0.001, 10.0, K_NEIGHBOURS);
+    let mut spike = history[0];
+    spike[0] = 100.0;
+    let raw = metrics(&[(ML_FEATURES[0].column, 100.0)]);
+    let reasons = json!(model.explain(&spike, &raw, 3)).to_string();
+    assert!(reasons.contains("higher than ever before"), "{reasons}");
+}
 
 #[test]
 fn anomalies_raise_a_notification() {
@@ -350,6 +673,101 @@ fn rare_events_are_found_among_many() {
     );
 }
 
+#[test]
+fn the_event_file_is_rotated() {
+    let dir = TempDir::new("event_file");
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        toast_notifications: false,
+        ..MonitorConfig::default()
+    };
+    let file = cfg.events_jsonl_path();
+    let full = std::fs::File::create(&file).unwrap();
+    full.set_len(EventManager::MAX_JSONL_BYTES).unwrap();
+    drop(full);
+
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    let mut events = EventManager::new(&cfg);
+    let mut sink = LiveEventSink {
+        storage: &mut storage,
+        events: &mut events,
+    };
+    sink.point("anomaly", "info", "first", unix_now(), json!({}));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 1, "a new file was begun");
+    let old = dir.0.join("events.jsonl.1");
+    assert_eq!(old.metadata().unwrap().len(), EventManager::MAX_JSONL_BYTES);
+
+    drop(storage);
+    assert_eq!(cmd_reset(&cfg, true), 0);
+    assert!(!file.exists() && !old.exists(), "reset deletes both");
+}
+
+#[test]
+fn redundant_indexes_are_dropped() {
+    let dir = TempDir::new("indexes");
+    let db = dir.0.join("metrics.db");
+    drop(Storage::new(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE INDEX idx_samples_ts ON samples(ts); CREATE INDEX idx_windows_ts ON windows(ts);",
+    )
+    .unwrap();
+    drop(Storage::new(&db).unwrap());
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'idx_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// An idle PC with a few harmless notes is healthy.
+#[test]
+fn harmless_events_are_no_warning() {
+    let dir = TempDir::new("healthy");
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        ..MonitorConfig::default()
+    };
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    let now = unix_now();
+    let mut add = |kind: &str, severity: &str, details: serde_json::Value| {
+        storage.insert_event(now - 60.0, now, kind, severity, kind, &details);
+        audit_system_health(&storage, &cfg, 1.0)["status"].clone()
+    };
+    assert_eq!(add("anomaly", "info", json!({})), json!("HEALTHY"));
+    let thermal = json!({"peak_temp_c": 88.0});
+    assert_eq!(add("gpu_thermal", "warning", thermal), json!("WARNING"));
+}
+
+#[test]
+fn the_page_file_advice_fits_this_pc() {
+    let dir = TempDir::new("page_file");
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        ..MonitorConfig::default()
+    };
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    let now = unix_now();
+    for (page_gb, wanted) in [(16.0, "32 GB (32768 MB)"), (32.0, "48 GB (49152 MB)")] {
+        let details = json!({
+            "ram_pct": 60.0,
+            "commit_pct": 98.0,
+            "peak_pct": 98.0,
+            "ram_gb": 31.7,
+            "page_file_gb": page_gb,
+        });
+        let title = "Memory pressure";
+        let id = storage.insert_event(now, now, "memory_pressure", "critical", title, &details);
+        let ctx = build_event_context(&storage, &cfg, Some(id), None).unwrap();
+        let text = offline_explain_event(&ctx, None);
+        assert!(text.contains(wanted), "{text}");
+    }
+}
+
 // ── Questions ────────────────────────────────────────────────────────────
 
 #[test]
@@ -381,6 +799,73 @@ fn questions_match_whole_words() {
         kinds(&events, "did my build program crash the PC"),
         ["system_crash"]
     );
+}
+
+#[test]
+fn the_explanation_shows_the_clock_only_if_it_was_measured() {
+    let sample = |ts: f64, mhz: f64| metrics(&[("ts", ts), ("cpu_pct", 30.0), ("cpu_mhz", mhz)]);
+    let clock =
+        |samples: &[MetricMap]| summarise_samples(samples, 0.0)["metrics"]["cpu_mhz"].clone();
+    let measured = clock(&[sample(1.0, 800.0), sample(2.0, 4200.0), sample(3.0, 4000.0)]);
+    assert_eq!(
+        measured,
+        json!({"min": 800.0, "mean": 3000.0, "max": 4200.0})
+    );
+    // Up to version 4.3 it was always the nominal clock.
+    assert!(clock(&[sample(1.0, 1900.0), sample(2.0, 1900.0)]).is_null());
+}
+
+/// The Wi-Fi question used to be answered with an analysis of the CPU load.
+#[test]
+fn a_question_is_not_answered_with_unrelated_events() {
+    let dir = TempDir::new("unrelated");
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        ..MonitorConfig::default()
+    };
+    let mut storage = Storage::new(&cfg.db_path()).unwrap();
+    let ask = |storage: &Storage, question: &str| {
+        let result = ask_question(storage, &cfg, question, 24.0, true);
+        let count = result["matched_events"].as_u64().unwrap();
+        (count, result["answer"].as_str().unwrap().to_string())
+    };
+    let (_, answer) = ask(&storage, "why is my Wi-Fi not working?");
+    assert_eq!(answer, "Nothing was recorded in the last 24 h.");
+
+    let now = unix_now();
+    for i in 0..7 {
+        let ts = now - 60.0 * f64::from(i + 1);
+        let title = format!("tool{i}.exe used 7 CPU cores");
+        storage.insert_event(ts, ts, "background_cpu", "warning", &title, &json!({}));
+    }
+    let (count, answer) = ask(&storage, "why is my Wi-Fi not working?");
+    assert_eq!(count, 0);
+    assert!(answer.starts_with("Nothing about that"), "{answer}");
+    assert!(answer.contains("tool0.exe"), "{answer}");
+    assert!(answer.contains("2 more"), "{answer}");
+    assert!(!answer.contains("Root Cause"), "{answer}");
+
+    let (count, answer) = ask(&storage, "why was the CPU so busy?");
+    assert_eq!(count, 7);
+    assert!(answer.starts_with("7 event(s) about that"), "{answer}");
+    assert!(answer.contains("Root Cause"), "{answer}");
+    // Names no particular problem.
+    assert_eq!(ask(&storage, "what happened today?").0, 7);
+}
+
+/// A driver that did not answer in time does not mean that nothing was sent.
+#[test]
+fn unknown_rates_are_not_shown_as_zero() {
+    let summary = summarize_rates(&metrics(&[
+        ("disk_read_bps", 2.0 * MB),
+        ("net_recv_bps", f64::NAN),
+        ("net_sent_bps", 0.0),
+    ]));
+    assert!(
+        summary.contains("disk 2.0 MB/s read / n/a write"),
+        "{summary}"
+    );
+    assert!(summary.contains("net n/a down / 0 B/s up"), "{summary}");
 }
 
 /// Ending `System` or `csrss.exe` crashes Windows, so that must never be the advice.

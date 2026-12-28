@@ -18,7 +18,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use crate::sampler::unix_now;
-use crate::winapi::{self, BOOL, DWORD, HANDLE};
+use crate::winapi::{self, foreign_text, BOOL, DWORD, HANDLE};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsString};
@@ -568,7 +568,7 @@ fn spi_image_name(buf: &[u8], off: usize) -> String {
         .iter()
         .map(|c| u16::from_le_bytes(*c))
         .collect();
-    String::from_utf16_lossy(&units)
+    foreign_text(&units)
 }
 
 /// Call `f(pid, process_entry_offset, threads)` for every process in the buffer.
@@ -929,9 +929,7 @@ pub fn wait_chain(tid: u32) -> Result<(Vec<WaitNode>, bool), String> {
             } else {
                 let raw = node.u.LockObject.ObjectName;
                 let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-                let name = OsString::from_wide(&raw[..len])
-                    .to_string_lossy()
-                    .into_owned();
+                let name = foreign_text(&raw[..len]);
                 out.push(WaitNode {
                     kind,
                     status,
@@ -1162,10 +1160,14 @@ pub fn walk_stack(pid: u32, tid: u32) -> StackResult {
                             buf.as_mut_ptr(),
                             buf.len() as DWORD,
                         );
-                        let full = OsString::from_wide(&buf[..n as usize])
-                            .to_string_lossy()
-                            .into_owned();
-                        let short = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+                        let path = &buf[..n as usize];
+                        let full = OsString::from_wide(path).to_string_lossy().into_owned();
+                        let short = foreign_text(path);
+                        let short = short
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or(&short)
+                            .to_string();
                         let os = full.is_empty() || is_os_module_path(&full, &windir);
                         (short, full, os)
                     })

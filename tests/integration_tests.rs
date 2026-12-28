@@ -8,11 +8,12 @@ use resmon::detector::{fit_model, sq_dist, sq_dist_scalar, AnomalyModel, Trainer
 use resmon::diagnostics::{
     ask_question, audit_system_health, build_event_context, explain_event, offline_explain_event,
 };
-use resmon::engine::{detect_sleep_gap, InstanceLock, Monitor};
+use resmon::engine::{InstanceLock, Monitor};
 use resmon::features::{
     fmt_bytes, fmt_feature, get_metric, to_matrix_row, MetricMap, WindowAggregator, ML_FEATURES,
     NUM_FEATURES,
 };
+use resmon::gpu::{NvmlClient, NvmlTelemetry};
 use resmon::processes::{ProcStats, ProcessTracker};
 use resmon::replay::{replay, tune_grid, ReplayMonitor};
 use resmon::responsiveness::{
@@ -116,7 +117,7 @@ fn test_features_and_window_aggregator() {
     assert_eq!(fmt_feature(&ML_FEATURES[0], 42.3), "42%");
     assert_eq!(fmt_feature(&ML_FEATURES[10], f64::NAN), "GPU asleep");
 
-    let mut agg = WindowAggregator::new(10);
+    let mut agg = WindowAggregator::new(10, 1.0);
     for t in 100..110 {
         assert!(agg.add(make_sample(t as f64, 20.0, 50.0)).is_none());
     }
@@ -382,16 +383,6 @@ fn test_stall_tracker_and_ui_freeze_attribution() {
 
 #[test]
 fn test_winapi_and_responsiveness_probe_live() {
-    // Command-line tag parser
-    assert_eq!(
-        winapi::extract_cmdline_tag(r#""C:\Python312\python.exe" -u -m uvicorn app.main:app"#),
-        Some("uvicorn".to_string())
-    );
-    assert_eq!(
-        winapi::extract_cmdline_tag(r#"node.exe "C:\projects\web\src\server.js" --port 3000"#),
-        Some("src/server.js".to_string())
-    );
-
     // Sleep clocks with 50 ms quantum tolerance
     let (up, unbiased) = winapi::sleep_clocks();
     assert!(up >= unbiased - 0.05 && unbiased > 0.0);
@@ -405,6 +396,11 @@ fn test_winapi_and_responsiveness_probe_live() {
     let isr = get_metric(&sample, "isr_pct");
     assert!(dpc.is_finite() && (0.0..=100.0).contains(&dpc));
     assert!(isr.is_finite() && (0.0..=100.0).contains(&isr));
+    let clock = get_metric(&sample, "cpu_mhz");
+    assert!(
+        clock.is_nan() || (100.0..=10_000.0).contains(&clock),
+        "{clock} MHz"
+    );
 
     // ProcessTracker sweep & Deep Attribution
     let mut pt = ProcessTracker::new(30.0);
@@ -635,10 +631,10 @@ fn test_native_rust_avx2_ecoqos_nvml_and_throttle_benefits() {
     );
 
     // 2. Verify Windows EcoQoS background priority + throttling setter executes cleanly
-    assert!(winapi::set_current_thread_eco_qos());
+    assert!(winapi::set_background_priority());
 
     // 3. Verify NVML asleep state keeps temperature unknown (NaN) and load/power zeroed
-    let asleep = winapi::NvmlTelemetry::asleep();
+    let asleep = NvmlTelemetry::asleep();
     assert_eq!(asleep.gpu_awake, 0.0);
     assert_eq!(asleep.gpu_util_pct, 0.0);
     assert!(asleep.gpu_temp_c.is_nan());
@@ -672,9 +668,9 @@ fn test_native_rust_avx2_ecoqos_nvml_and_throttle_benefits() {
     pt_no_cmd.cmdline_attribution = false;
     let _ = pt_no_cmd.sweep(unix_now());
 
-    // 6. Verify powrprof PowerTelemetry (CPU clocks + battery if present) and rate summary formatting
+    // 6. Verify powrprof PowerTelemetry (CPU clock limit + battery if present) and rate summary formatting
     let pwr = winapi::power_telemetry();
-    assert!(pwr.cpu_mhz.is_nan() || pwr.cpu_mhz > 0.0);
+    assert!(pwr.cpu_mhz_limit.is_nan() || pwr.cpu_mhz_limit > 0.0);
     assert!(pwr.battery_pct.is_nan() || (0.0..=100.0).contains(&pwr.battery_pct));
 
     let mut summary_sample = make_sample(300.0, 22.0, 61.0);
@@ -692,7 +688,7 @@ fn test_native_rust_avx2_ecoqos_nvml_and_throttle_benefits() {
     assert!(winapi::harden_dll_search_order());
     assert!(winapi::system_drive_free_gb().is_finite());
     // Must not fail or panic if GPU is asleep/present/absent after System32 hardening
-    let _ = winapi::NvmlClient::try_new();
+    let _ = NvmlClient::try_new();
 }
 
 #[test]
@@ -1029,7 +1025,7 @@ fn test_winapi_drivers_and_network_filters() {
         !drivers.is_empty(),
         "expected active non-inbox kernel drivers on Windows 11"
     );
-    assert!(winapi::network_octets().is_some());
+    assert!(winapi::network_counters().is_some());
 
     let dir = temp_test_dir("cfg_thr");
     let toml_path = dir.join("config.toml");
@@ -1106,16 +1102,7 @@ fn test_window_stall_lock_suppression_s0ix_sleep_and_commit_starvation() {
         200.0, 500.0, true, false, true, false
     ));
 
-    // 2. Short Modern Standby (S0ix) sleep detection via unbiased clock drift
-    assert!(detect_sleep_gap(1.0, 30.0, Some((100.0, 100.0)), (101.0, 101.0)).is_none());
-    let s0ix = detect_sleep_gap(3.0, 30.0, Some((100.0, 100.0)), (103.0, 100.5))
-        .expect("2.5s S0ix sleep must be detected even below 30s wall threshold");
-    assert!((s0ix - 2.5).abs() < 1e-6);
-    let wall = detect_sleep_gap(45.0, 30.0, Some((100.0, 100.0)), (145.0, 145.0))
-        .expect("large wall gap must be detected");
-    assert!((wall - 45.0).abs() < 1e-6);
-
-    // 3. Post-resume DPC storm grace suppresses brief wake-up spikes, then detects real storms
+    // 2. Post-resume DPC storm grace suppresses brief wake-up spikes, then detects real storms
     let mut mon = ReplayMonitor::new(MonitorConfig::default());
     let mut uif = UiFreeze::new();
     uif.set_resume_grace(110.0);
@@ -1140,7 +1127,7 @@ fn test_window_stall_lock_suppression_s0ix_sleep_and_commit_starvation() {
         "real DPC storm after resume grace expires must be reported"
     );
 
-    // 4. Commit-limit starvation (high commit, moderate RAM) distinguishes itself from RAM swap thrashing
+    // 3. Commit-limit starvation (high commit, moderate RAM) distinguishes itself from RAM swap thrashing
     let cfg = MonitorConfig {
         memory_sustain_sec: 5.0,
         ..MonitorConfig::default()
@@ -1273,6 +1260,14 @@ fn test_system_crash_detection_from_event_log_records() {
         "UI freeze (1s): Windows shell (explorer.exe taskbar) stalled",
         &json!({ "source": "taskbar" }),
     );
+    mon.core.storage.insert_event(
+        crash - 40.0,
+        crash - 40.0,
+        "device_error",
+        "warning",
+        "Disk 1: reading or writing failed",
+        &json!({ "class": "disk" }),
+    );
     // Many newer events (the new session) must not crowd out the one before the crash.
     for i in 0..120 {
         let t = boot + 1.0 + i as f64 * 0.1;
@@ -1380,6 +1375,11 @@ fn test_system_crash_detection_from_event_log_records() {
     let factors = d["factors"].as_array().unwrap();
     assert!(
         factors.contains(&json!("ui_freezes_before")),
+        "{:?}",
+        factors
+    );
+    assert!(
+        factors.contains(&json!("device_error_before")),
         "{:?}",
         factors
     );

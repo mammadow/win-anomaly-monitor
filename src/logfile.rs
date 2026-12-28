@@ -2,7 +2,7 @@
 
 use chrono::Local;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const LOG_FILE_NAME: &str = "monitor.log";
 /// `monitor.log` is renamed to `monitor.log.1` (replacing the previous one) past this size.
@@ -26,12 +26,18 @@ pub fn append(data_dir: &Path, level: &str, msg: &str) {
     }
 }
 
-fn rotate(path: &Path, max_bytes: u64) {
+/// Rename a file that has grown past `max_bytes`, replacing the one renamed before.
+pub fn rotate(path: &Path, max_bytes: u64) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
-        let mut old = path.as_os_str().to_os_string();
-        old.push(".1");
-        let _ = std::fs::rename(path, old);
+        let _ = std::fs::rename(path, rotated(path));
     }
+}
+
+/// Where [`rotate`] puts a file.
+pub fn rotated(path: &Path) -> PathBuf {
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".1");
+    PathBuf::from(old)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! and non-blocking Windows 11 toast notifications (`Notifier`).
 
 use crate::config::MonitorConfig;
+use crate::logfile;
 use crate::sampler::mono_now;
 use crate::storage::{EventRecord, Storage};
 use chrono::{Local, TimeZone};
@@ -185,6 +186,9 @@ impl EventManager {
     /// Open events change every second (duration, title); write them through at most this
     /// often. Opening, escalating, reopening and closing always write at once.
     pub const SAVE_EVERY_SEC: f64 = 5.0;
+    /// `events.jsonl` is renamed to `events.jsonl.1` (replacing the previous one) past this
+    /// size. The database keeps every event.
+    pub const MAX_JSONL_BYTES: u64 = 10 * 1024 * 1024;
 
     pub fn new(cfg: &MonitorConfig) -> Self {
         Self {
@@ -364,6 +368,7 @@ impl EventManager {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
+        logfile::rotate(&self.jsonl_path, Self::MAX_JSONL_BYTES);
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)

@@ -23,7 +23,9 @@
 
 use crate::features::{get_metric, MetricMap};
 use crate::storage::{EventRecord, Storage};
-use crate::winapi::{BOOL, DWORD, HANDLE};
+use crate::winapi::{
+    reg_value, wide, BOOL, CPU0_KEY, DWORD, HANDLE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 use std::ffi::c_void;
@@ -65,12 +67,6 @@ const EVT_NEXT_TIMEOUT_MS: DWORD = 5000;
 const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
 const ERROR_NO_MORE_ITEMS: DWORD = 259;
 
-/// `HKEY_LOCAL_MACHINE`, sign-extended like the SDK's `(HKEY)(ULONG_PTR)(LONG)0x80000002`.
-const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
-const RRF_RT_REG_SZ: DWORD = 0x0000_0002;
-const RRF_RT_REG_BINARY: DWORD = 0x0000_0008;
-const CPU0_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
-
 #[link(name = "wevtapi")]
 extern "system" {
     fn EvtQuery(Session: HANDLE, Path: *const u16, Query: *const u16, Flags: DWORD) -> HANDLE;
@@ -111,23 +107,6 @@ extern "system" {
     fn ResetEvent(h: HANDLE) -> BOOL;
     fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
     fn CloseHandle(h: HANDLE) -> BOOL;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegGetValueW(
-        hkey: HANDLE,
-        lpSubKey: *const u16,
-        lpValue: *const u16,
-        dwFlags: DWORD,
-        pdwType: *mut DWORD,
-        pvData: *mut c_void,
-        pcbData: *mut DWORD,
-    ) -> i32;
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct EvtHandle(HANDLE);
@@ -685,8 +664,12 @@ fn render_xml(event: HANDLE, buf: &mut Vec<u16>) -> Option<String> {
 /// Read Kernel-Power 41, EventLog 6008 and WER 1001 records written at or after `since`
 /// (unix s) from the System log, oldest first. Needs no elevation.
 pub fn query_system_log(since: f64) -> Result<Vec<LogEvent>, String> {
-    let path = wide("System");
-    let query = wide(&crash_query_xpath(since));
+    query_log("System", &crash_query_xpath(since))
+}
+
+/// Records of an event log that match an XPath expression or a structured query, oldest first.
+pub fn query_log(channel: &str, query: &str) -> Result<Vec<LogEvent>, String> {
+    let (path, query) = (wide(channel), wide(query));
     let rs = unsafe {
         EvtQuery(
             null_mut(),
@@ -696,7 +679,7 @@ pub fn query_system_log(since: f64) -> Result<Vec<LogEvent>, String> {
         )
     };
     if rs.is_null() {
-        return Err(format!("EvtQuery(System) failed: error {}", unsafe {
+        return Err(format!("EvtQuery({}) failed: error {}", channel, unsafe {
             GetLastError()
         }));
     }
@@ -751,8 +734,9 @@ pub struct LogWatch {
 unsafe impl Send for LogWatch {}
 
 impl LogWatch {
-    pub fn new(channel: &str, xpath: &str) -> Result<Self, String> {
-        let (path, query) = (wide(channel), wide(xpath));
+    /// `query` is an XPath expression or a structured query.
+    pub fn new(channel: &str, query: &str) -> Result<Self, String> {
+        let (path, query) = (wide(channel), wide(query));
         unsafe {
             let signal = CreateEventW(null_mut(), 1, 0, null_mut());
             if signal.is_null() {
@@ -806,29 +790,6 @@ impl Drop for LogWatch {
 }
 
 // ── CPU identity (for 0x101 / 0x124) ────────────────────────────────────────
-
-fn reg_value(key: &str, value: &str, flags: DWORD) -> Option<Vec<u8>> {
-    let k = wide(key);
-    let v = wide(value);
-    let mut buf = vec![0u8; 512];
-    let mut size = buf.len() as DWORD;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE as HANDLE,
-            k.as_ptr(),
-            v.as_ptr(),
-            flags,
-            null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    buf.truncate(size as usize);
-    Some(buf)
-}
 
 fn reg_string(key: &str, value: &str) -> Option<String> {
     let b = reg_value(key, value, RRF_RT_REG_SZ)?;

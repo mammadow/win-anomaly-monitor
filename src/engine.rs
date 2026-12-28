@@ -4,6 +4,7 @@
 use crate::config::MonitorConfig;
 use crate::crashlog::{self, CrashTracker, LogEvent, LogWatch};
 use crate::detector::{AnomalyModel, Trainer};
+use crate::devlog::{self, DeviceError};
 use crate::events::{EventManager, EventSink, LiveEventSink};
 use crate::features::{get_metric, get_metric_or, MetricMap, WindowAggregator};
 use crate::logfile;
@@ -18,6 +19,7 @@ use crate::update::{self, Outcome, Version};
 use crate::winapi;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,7 +107,7 @@ impl InstanceLock {
 }
 
 /// `true` if `pid` is a running `resmon.exe` / `resmonw.exe`.
-fn is_monitor_process(pid: u32) -> bool {
+pub(crate) fn is_monitor_process(pid: u32) -> bool {
     winapi::process_image_name(pid).is_some_and(|n| {
         matches!(
             n.to_ascii_lowercase().as_str(),
@@ -146,16 +148,13 @@ impl MonitorContext for MonitorCore {
     fn activity(&self, since: f64) -> Value {
         let (top_cpu, top_io) = self.procs.top_activity(since, 4);
         let top_mem = self.procs.top_memory(5);
-        let mut gpu_clients = Vec::new();
-        for pid in self.sampler.gpu.client_pids() {
-            let name = self
-                .procs
-                .name_for_pid(pid)
-                .unwrap_or_else(|| format!("PID {}", pid));
-            if !gpu_clients.contains(&name) {
-                gpu_clients.push(name);
-            }
-        }
+        let gpu_clients = self.sampler.gpu.clients().into_iter().map(|c| {
+            let name = self.procs.name_for_pid(c.pid);
+            let name = name.unwrap_or_else(|| format!("PID {}", c.pid));
+            (name, c.load_pct)
+        });
+        let memory = winapi::memory_status();
+        let gb = |bytes: f64| (bytes / f64::from(1u32 << 30) * 10.0).round() / 10.0;
         let user_idle = self
             .last_sample
             .as_ref()
@@ -165,9 +164,13 @@ impl MonitorContext for MonitorCore {
             "top_cpu": top_cpu,
             "top_io": top_io,
             "top_memory": top_mem,
-            "gpu_clients": gpu_clients,
+            "gpu_clients": gpu_clients_by_name(gpu_clients),
             "foreground": self.procs.foreground_name(),
             "user_idle": user_idle,
+            "memory": {
+                "ram_gb": gb(memory.ram_bytes),
+                "page_file_gb": gb(memory.commit_limit_bytes - memory.ram_bytes),
+            },
         })
     }
 
@@ -195,25 +198,77 @@ impl MonitorContext for MonitorCore {
     }
 }
 
-/// Detect OS sleep/resume via either a wall-clock jump exceeding `wall_threshold_sec`
-/// or Modern Standby (S0ix) clock divergence (`GetTickCount64` advancing faster than
-/// `QueryUnbiasedInterruptTime` by more than 1 second).
-pub fn detect_sleep_gap(
-    wall_gap_sec: f64,
-    wall_threshold_sec: f64,
-    prev_clocks: Option<(f64, f64)>,
-    curr_clocks: (f64, f64),
-) -> Option<f64> {
-    if wall_gap_sec > wall_threshold_sec {
-        return Some(wall_gap_sec);
-    }
-    if let Some((p_up, p_unb)) = prev_clocks {
-        let slept = (curr_clocks.0 - p_up) - (curr_clocks.1 - p_unb);
-        if slept > 1.0 {
-            return Some(slept);
+/// Programs using the GPU, the busiest first. Processes with the same name count as one.
+pub fn gpu_clients_by_name(clients: impl Iterator<Item = (String, Option<f64>)>) -> Vec<Value> {
+    let mut by_name: Vec<(String, Option<f64>)> = Vec::new();
+    for (name, load) in clients {
+        match by_name.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, sum)) => {
+                *sum = match (*sum, load) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                }
+            }
+            None => by_name.push((name, load)),
         }
     }
-    None
+    by_name.sort_by(|a, b| b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)));
+    by_name
+        .into_iter()
+        .map(|(name, load)| json!({"name": name, "sm_util_pct": load.map(f64::round)}))
+        .collect()
+}
+
+/// Why two samples are further apart than planned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Gap {
+    /// The PC slept for this many seconds.
+    Slept(f64),
+    /// The clock was set forward by this many seconds.
+    ClockForward(f64),
+    /// The PC was awake, but the monitor could not take a sample for this many seconds.
+    Stalled(f64),
+}
+
+/// Being awake this long without a sample is worth a line in the log.
+pub const STALL_SEC: f64 = 10.0;
+
+/// `wall_gap` is the time between two samples by the clock of the PC, `before` and `now` what
+/// [`winapi::sleep_clocks`] returned with them. If the PC was only busy, the readings are still
+/// good, so that must not be mistaken for sleep.
+pub fn classify_gap(
+    wall_gap: f64,
+    threshold: f64,
+    before: Option<(f64, f64)>,
+    now: (f64, f64),
+) -> Option<Gap> {
+    let Some((up_before, awake_before)) = before else {
+        return (wall_gap > threshold).then_some(Gap::Slept(wall_gap));
+    };
+    let up = now.0 - up_before;
+    let awake = now.1 - awake_before;
+    if up - awake > 1.0 {
+        Some(Gap::Slept(up - awake))
+    } else if wall_gap - up > threshold {
+        Some(Gap::ClockForward(wall_gap - up))
+    } else if awake >= STALL_SEC {
+        Some(Gap::Stalled(awake))
+    } else {
+        None
+    }
+}
+
+/// When to take the next sample (all times by [`mono_now`]). A late one does not move those
+/// after it, and is not followed by a burst that catches up: that would measure rates over
+/// almost no time. Beats that cannot be met are left out.
+pub fn next_beat(planned: f64, started: f64, now: f64, interval: f64) -> f64 {
+    let earliest = (started + 0.5 * interval).max(now);
+    let next = planned + interval;
+    if next < earliest {
+        next + ((earliest - next) / interval).ceil() * interval
+    } else {
+        next
+    }
 }
 
 pub struct Monitor {
@@ -226,8 +281,16 @@ pub struct Monitor {
     last_tick_ts: Option<f64>,
     last_sleep_clocks: Option<(f64, f64)>,
     next_proc_sweep: f64,
+    /// Since the start: how often the PC was awake but no sample was taken for [`STALL_SEC`],
+    /// and the longest time between two samples.
+    stalls: u32,
+    longest_gap_sec: f64,
     /// Windows' own records about programs that got no network port.
     port_refusals: Result<LogWatch, String>,
+    /// And about errors of disks, graphics and other devices.
+    device_log: Result<LogWatch, String>,
+    /// Records of it that were read at the start. The watch may deliver them once more.
+    device_records_read: HashSet<u64>,
     next_flush: f64,
     next_train: f64,
     next_prune: f64,
@@ -258,11 +321,15 @@ impl Monitor {
     pub const CRASH_CHECK_EVERY_SEC: f64 = 600.0;
     /// A wall clock that moves back further than this was changed by hand or by time sync.
     pub const CLOCK_BACK_SEC: f64 = 5.0;
+    /// At the start, look this far back for errors of devices that nobody has seen yet, and
+    /// only this far the first time.
+    pub const DEVICE_LOG_DAYS: f64 = 7.0;
+    pub const DEVICE_LOG_FIRST_SEC: f64 = 3600.0;
 
     pub fn new(cfg: MonitorConfig) -> Result<Self, String> {
         let storage = Storage::new(&cfg.db_path())?;
         let sampler = SystemSampler::new(&cfg);
-        let aggregator = WindowAggregator::new(cfg.window_sec);
+        let aggregator = WindowAggregator::new(cfg.window_sec, cfg.sample_interval_sec);
         let proc_hist_sec = (cfg.window_sec as f64 * 6.0).max(120.0);
         let mut procs = ProcessTracker::new(proc_hist_sec);
         procs.cmdline_attribution = cfg.cmdline_attribution;
@@ -318,7 +385,11 @@ impl Monitor {
             last_tick_ts: None,
             last_sleep_clocks: Some(winapi::sleep_clocks()),
             next_proc_sweep: 0.0,
+            stalls: 0,
+            longest_gap_sec: 0.0,
             port_refusals: LogWatch::new("System", ports::REFUSAL_XPATH),
+            device_log: LogWatch::new("System", &devlog::query(None)),
+            device_records_read: HashSet::new(),
             next_flush: 0.0,
             next_train,
             next_prune: 0.0,
@@ -335,8 +406,7 @@ impl Monitor {
         let mut lock = InstanceLock::new(self.core.cfg.lock_path());
         lock.acquire()?;
         let stale_closed = self.core.storage.close_stale_open_events();
-        logfile::append(
-            &self.core.cfg.data_dir,
+        self.log(
             "INFO",
             &format!(
                 "resmon v{} started (PID {}, tray={}, closed_stale_open={})",
@@ -346,17 +416,21 @@ impl Monitor {
                 stale_closed
             ),
         );
-        if let Err(ref e) = self.port_refusals {
-            logfile::append(
-                &self.core.cfg.data_dir,
-                "WARN",
-                &format!("Not watching the System log for port shortages: {}", e),
-            );
+        for (watch, what) in [
+            (&self.port_refusals, "port shortages"),
+            (&self.device_log, "device errors"),
+        ] {
+            if let Err(e) = watch {
+                self.log(
+                    "WARN",
+                    &format!("Not watching the System log for {}: {}", what, e),
+                );
+            }
         }
         winapi::install_ctrl_handler(Arc::clone(&self.stop));
-        // The sampler thread runs in Efficiency Mode (EcoQoS); only the `probe-*` threads need
-        // to be scheduled promptly.
-        let _ = winapi::set_current_thread_eco_qos();
+        if !winapi::set_sampler_priority() {
+            self.log("WARN", "Could not set the thread priority");
+        }
 
         if enable_tray || self.core.cfg.tray_enabled {
             self.tray = Some(TrayController::start(
@@ -373,6 +447,7 @@ impl Monitor {
         // Crashes since the last run, before the first tick replaces the `state.json` the
         // crashed session left behind.
         self.load_pre_crash_state();
+        self.catch_up_on_device_errors(unix_now());
         self.check_crashes(unix_now());
 
         let now = unix_now();
@@ -387,17 +462,13 @@ impl Monitor {
         }
 
         let interval = self.core.cfg.sample_interval_sec;
-        let mut next_t = mono_now();
-
-        while !self.stop.load(Ordering::Relaxed) {
+        // Starting up took a while, which is not what the first sample should measure.
+        self.core.sampler.prime();
+        let mut next = mono_now() + interval;
+        while self.wait_until(next) {
+            let started = mono_now();
             self.tick();
-            next_t += interval;
-            let sleep_for = next_t - mono_now();
-            if sleep_for > 0.0 {
-                std::thread::sleep(Duration::from_secs_f64(sleep_for));
-            } else {
-                next_t = mono_now();
-            }
+            next = next_beat(next, started, mono_now(), interval);
         }
 
         self.save_and_stop();
@@ -409,15 +480,28 @@ impl Monitor {
         Ok(())
     }
 
+    /// Returns `false` as soon as the monitor should stop.
+    fn wait_until(&self, at: f64) -> bool {
+        const CHECK_STOP_SEC: f64 = 1.0;
+        while !self.stop.load(Ordering::Relaxed) {
+            let left = at - mono_now();
+            if left <= 0.0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs_f64(left.min(CHECK_STOP_SEC)));
+        }
+        false
+    }
+
+    fn log(&self, level: &str, msg: &str) {
+        logfile::append(&self.core.cfg.data_dir, level, msg);
+    }
+
     pub fn tick(&mut self) {
         match self.core.trainer.poll() {
             Ok(Some(fresh)) => self.core.model = Some(fresh),
             Ok(None) => {}
-            Err(e) => logfile::append(
-                &self.core.cfg.data_dir,
-                "ERROR",
-                &format!("Model training failed: {}", e),
-            ),
+            Err(e) => self.log("ERROR", &format!("Model training failed: {}", e)),
         }
 
         if let Some(ref tray) = self.tray {
@@ -426,8 +510,7 @@ impl Monitor {
                 let enabled = tray.notifications_enabled();
                 self.core.events.notifier.enabled = enabled;
                 let _ = self.core.storage.set_notifications_enabled(enabled);
-                logfile::append(
-                    &self.core.cfg.data_dir,
+                self.log(
                     "INFO",
                     &format!(
                         "Notifications toggled {} via tray",
@@ -440,8 +523,7 @@ impl Monitor {
         if update::take_auto_changed() {
             let enabled = update::auto_enabled();
             let _ = self.core.storage.set_auto_update(enabled);
-            logfile::append(
-                &self.core.cfg.data_dir,
+            self.log(
                 "INFO",
                 &format!(
                     "Automatic updates turned {} via tray",
@@ -461,37 +543,58 @@ impl Monitor {
                 self.last_sleep_clocks = Some(curr_clocks);
                 return;
             }
-            let sleep_gap = (5.0 * self.core.cfg.sample_interval_sec).max(30.0);
-            if let Some(slept) = detect_sleep_gap(
+            let threshold = (5.0 * self.core.cfg.sample_interval_sec).max(30.0);
+            let gap = classify_gap(
                 now - last_ts,
-                sleep_gap,
+                threshold,
                 self.last_sleep_clocks,
                 curr_clocks,
-            ) {
-                self.rules.close_open_on_sleep(&mut self.core, last_ts);
-                logfile::append(
-                    &self.core.cfg.data_dir,
-                    "INFO",
-                    &format!(
-                        "Sleep/resume gap detected ({:.1}s); closed active episodes and re-primed samplers",
-                        slept
-                    ),
-                );
-                self.core.sampler.prime();
-                self.core.aggregator.reset();
-                self.core.procs.reset();
-                self.rules.reset();
-                self.rules.set_resume_grace(now + 10.0);
-                let ml_grace = if slept >= 15.0 {
-                    self.core.cfg.grace_period_sec
-                } else {
-                    15.0
-                };
-                self.grace_until = self.grace_until.max(now + ml_grace);
+            );
+            match gap {
+                Some(Gap::Slept(sec)) => {
+                    self.log(
+                        "INFO",
+                        &format!("Back from sleep ({:.0} s); closed active episodes", sec),
+                    );
+                    let short = sec < 15.0;
+                    let ml_grace = if short {
+                        15.0
+                    } else {
+                        self.core.cfg.grace_period_sec
+                    };
+                    self.restart_after_gap(last_ts, now, ml_grace);
+                }
+                Some(Gap::ClockForward(sec)) => {
+                    self.log(
+                        "INFO",
+                        &format!(
+                            "System clock moved forward {:.0} s; closed active episodes",
+                            sec
+                        ),
+                    );
+                    self.restart_after_gap(last_ts, now, 0.0);
+                }
+                Some(Gap::Stalled(sec)) => {
+                    self.stalls += 1;
+                    self.log(
+                        "WARN",
+                        &format!(
+                            "No sample for {:.0} s although the PC was awake (CPU {:.0}%, RAM {:.0}%, commit {:.0}%)",
+                            sec,
+                            get_metric(&s, "cpu_pct"),
+                            get_metric(&s, "ram_pct"),
+                            get_metric(&s, "commit_pct")
+                        ),
+                    );
+                }
+                None => {}
+            }
+            if matches!(gap, Some(Gap::Slept(_) | Gap::ClockForward(_))) {
                 self.last_tick_ts = Some(now);
                 self.last_sleep_clocks = Some(curr_clocks);
                 return;
             }
+            self.longest_gap_sec = self.longest_gap_sec.max(now - last_ts);
         }
         self.last_tick_ts = Some(now);
         self.last_sleep_clocks = Some(curr_clocks);
@@ -513,6 +616,14 @@ impl Monitor {
                 let usage = usage.unwrap_or_default();
                 self.rules.on_ports(&mut self.core, &usage, &refusals, now);
             }
+        }
+
+        let records = match self.device_log {
+            Ok(ref mut watch) => watch.poll(),
+            Err(_) => Vec::new(),
+        };
+        if sweep_due || !records.is_empty() {
+            self.on_device_records(&records, now);
         }
 
         self.core.storage.add_sample(&s);
@@ -549,8 +660,7 @@ impl Monitor {
                     if let Some(ref tray) = self.tray {
                         tray.set_notifications_enabled(db_enabled);
                     }
-                    logfile::append(
-                        &self.core.cfg.data_dir,
+                    self.log(
                         "INFO",
                         &format!(
                             "Notifications synced {} from storage",
@@ -638,7 +748,7 @@ impl Monitor {
                 )
             }
         };
-        logfile::append(&self.core.cfg.data_dir, level, &text);
+        self.log(level, &text);
         if notify {
             tray::show_balloon_notification("resmon", &text, severity);
         }
@@ -663,11 +773,7 @@ impl Monitor {
         }
         let replaced = || update::program_dir().is_ok_and(|dir| update::was_replaced(&dir));
         if self.core.storage.take_restart_request() && replaced() {
-            logfile::append(
-                &self.core.cfg.data_dir,
-                "INFO",
-                "Another version was installed, restarting",
-            );
+            self.log("INFO", "Another version was installed, restarting");
             update::request_restart(&self.stop, false);
         } else if auto && now >= self.next_update_check {
             self.next_update_check = now + Self::UPDATE_CHECK_EVERY_SEC;
@@ -681,11 +787,60 @@ impl Monitor {
         }
     }
 
+    /// Nothing is known about the time since `last_ts`: end what was going on then, and measure
+    /// from here on.
+    fn restart_after_gap(&mut self, last_ts: f64, now: f64, ml_grace: f64) {
+        self.rules.close_open_on_sleep(&mut self.core, last_ts);
+        self.core.sampler.prime();
+        self.core.aggregator.reset();
+        self.core.procs.reset();
+        self.rules.reset();
+        self.rules.set_resume_grace(now + 10.0);
+        self.grace_until = self.grace_until.max(now + ml_grace);
+    }
+
+    /// Report the errors of devices that Windows logged while no monitor was running.
+    fn catch_up_on_device_errors(&mut self, now: f64) {
+        let read_until = self.core.storage.get_meta(devlog::META_READ_UNTIL);
+        let since = match read_until.and_then(|v| v.trim().parse::<f64>().ok()) {
+            Some(t) if t <= now => t.max(now - Self::DEVICE_LOG_DAYS * 86400.0),
+            _ => now - Self::DEVICE_LOG_FIRST_SEC,
+        };
+        match crashlog::query_log("System", &devlog::query(Some(since))) {
+            Ok(records) => {
+                self.on_device_records(&records, now);
+                self.device_records_read = records.iter().map(|r| r.record_id).collect();
+                self.set_device_log_read_until(now);
+            }
+            Err(e) => self.log(
+                "WARN",
+                &format!("Cannot search the System log for device errors: {}", e),
+            ),
+        }
+    }
+
+    fn on_device_records(&mut self, records: &[LogEvent], now: f64) {
+        let errors: Vec<DeviceError> = records
+            .iter()
+            .filter(|r| !self.device_records_read.contains(&r.record_id))
+            .filter_map(devlog::parse)
+            .collect();
+        self.rules.on_device_errors(&mut self.core, &errors, now);
+        if let Some(last) = errors.iter().map(|e| e.ts).reduce(f64::max) {
+            // Times in the log are more precise than ours: do not read the last one again.
+            self.set_device_log_read_until(last + 0.001);
+        }
+    }
+
+    fn set_device_log_read_until(&mut self, ts: f64) {
+        let value = format!("{:.6}", ts);
+        let _ = self.core.storage.set_meta(devlog::META_READ_UNTIL, &value);
+    }
+
     /// All schedules and open episodes are in wall-clock time. After the clock is set back they
     /// would sit in the future, pausing sweeps, training and pruning until it caught up again.
     fn on_clock_set_back(&mut self, by_sec: f64, now: f64) {
-        logfile::append(
-            &self.core.cfg.data_dir,
+        self.log(
             "INFO",
             &format!(
                 "System clock moved back {:.0}s; restarted schedules and closed active episodes",
@@ -693,6 +848,7 @@ impl Monitor {
             ),
         );
         self.rules.close_open_on_sleep(&mut self.core, now);
+        self.rules.device_errors.close_open(&mut self.core, now);
         self.core.sampler.prime();
         self.core.aggregator.reset();
         self.core.procs.reset();
@@ -733,8 +889,7 @@ impl Monitor {
             }
             Err(e) => {
                 if self.crash_log_error.as_deref() != Some(e.as_str()) {
-                    logfile::append(
-                        &self.core.cfg.data_dir,
+                    self.log(
                         "WARN",
                         &format!("Crash detection: cannot read the System event log: {}", e),
                     );
@@ -767,11 +922,7 @@ impl Monitor {
                 .report(&mut self.core, crash, &pre, now);
             self.crash_tracker
                 .mark_reported(&mut self.core.storage, crash);
-            logfile::append(
-                &self.core.cfg.data_dir,
-                "WARN",
-                &format!("Recorded event #{}: {}", ev.id, ev.title),
-            );
+            self.log("WARN", &format!("Recorded event #{}: {}", ev.id, ev.title));
         }
         ready.len()
     }
@@ -807,6 +958,7 @@ impl Monitor {
     /// process a few seconds after asking it to stop.
     pub fn save_and_stop(&mut self) {
         let now = unix_now();
+        self.rules.device_errors.close_open(&mut self.core, now);
         let open_list: Vec<_> = self.core.events.open_events.values().cloned().collect();
         for mut ev in open_list {
             self.core.events.close_with_storage(
@@ -822,14 +974,14 @@ impl Monitor {
         if let Some(ref sample) = self.core.last_sample {
             self.write_state_with_stopped(sample, now, true);
         }
-        logfile::append(
-            &self.core.cfg.data_dir,
+        self.log(
             "INFO",
             &format!("resmon stopped cleanly (PID {})", winapi::current_pid()),
         );
     }
 
-    /// Stop the probe, tray and training threads.
+    /// Stop the probe and tray threads. Training is not waited for: it can take a while, and
+    /// the model file is replaced in one step or not at all.
     fn close_threads(&mut self) {
         if let Some(ref mut probe) = self.core.ui_probe {
             probe.close();
@@ -837,7 +989,6 @@ impl Monitor {
         if let Some(ref mut tray) = self.tray {
             tray.close();
         }
-        self.core.trainer.join();
     }
 
     pub fn write_state(&self, sample: &MetricMap, now: f64) {
@@ -905,6 +1056,10 @@ impl Monitor {
             "updated_at": now,
             "updated_iso": updated_iso,
             "in_grace_period": now < self.grace_until,
+            "sampling": {
+                "stalls": self.stalls,
+                "longest_gap_sec": (self.longest_gap_sec * 10.0).round() / 10.0,
+            },
             "summary": summarize_rates(sample),
             "sample": Value::Object(clean_sample),
             "activity": self.core.activity(now - 30.0),
@@ -931,4 +1086,48 @@ impl Monitor {
 pub fn read_state_file(path: &Path) -> Option<Value> {
     let txt = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&txt).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_errors_found_twice_are_counted_once() {
+        let dir = std::env::temp_dir().join(format!("resmon_device_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut mon = Monitor::new(MonitorConfig {
+            data_dir: dir.clone(),
+            toast_notifications: false,
+            ui_probe_enabled: false,
+            ..MonitorConfig::default()
+        })
+        .unwrap();
+        let now = unix_now();
+        let record = |record_id: u64, ts: f64| LogEvent {
+            provider: "disk".to_string(),
+            event_id: 51,
+            record_id,
+            ts,
+            data: vec![(String::new(), r"\Device\Harddisk91\DR1".to_string())],
+            ..LogEvent::default()
+        };
+
+        // The first record was found by the search at the start, and arrives once more.
+        let first = record(7, now - 5.0);
+        mon.on_device_records(std::slice::from_ref(&first), now);
+        mon.device_records_read = HashSet::from([7]);
+        mon.on_device_records(&[first, record(8, now - 1.0)], now);
+        mon.save_and_stop();
+
+        let events = mon.core.storage.query_events(0.0, Some("device_error"), 10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].details["count"], json!(2));
+        assert!(!events[0].is_open);
+        let read_until = mon.core.storage.get_meta(devlog::META_READ_UNTIL).unwrap();
+        let read_until: f64 = read_until.parse().unwrap();
+        assert!((read_until - (now - 1.0)).abs() < 0.01, "{read_until}");
+        drop(mon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

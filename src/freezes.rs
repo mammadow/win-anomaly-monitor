@@ -1,6 +1,7 @@
 //! UI freezes (`UiFreeze`) and their likely causes, and sustained driver interrupt load
 //! (`DpcStorm`).
 
+use crate::devlog::{DeviceClass, DeviceError};
 use crate::events::{fmt_duration, Event};
 use crate::features::{fmt_bytes, get_metric, get_metric_or, MetricMap};
 use crate::hangcapture;
@@ -17,6 +18,7 @@ type FreezeKey = (String, usize);
 /// events. Whatever is frozen at the same time belongs to one incident and one event.
 pub struct UiFreeze {
     recent_samples: VecDeque<MetricMap>,
+    device_errors: VecDeque<DeviceError>,
     incident: Option<Incident>,
     start_proc_cpu: HashMap<FreezeKey, Option<f64>>,
     dpc: DpcStorm,
@@ -71,10 +73,15 @@ impl UiFreeze {
     /// Average response time from which a disk can hold up a UI thread. SSDs answer in well
     /// under 1 ms, hard disks in about 10 ms.
     const DISK_SLOW_MS: f64 = 25.0;
+    /// A driver reports an error this long before or after the freeze it causes: it first waits
+    /// for the device, and Windows may write the record once everything works again.
+    const DEVICE_ERROR_SEC: f64 = 10.0;
+    const DEVICE_ERRORS_KEPT: usize = 50;
 
     pub fn new() -> Self {
         Self {
             recent_samples: VecDeque::with_capacity(Self::SAMPLE_RING + 2),
+            device_errors: VecDeque::new(),
             incident: None,
             start_proc_cpu: HashMap::new(),
             dpc: DpcStorm::default(),
@@ -105,6 +112,15 @@ impl UiFreeze {
         self.dpc.on_sample(ctx, s, now);
     }
 
+    pub fn on_device_errors(&mut self, errors: &[DeviceError]) {
+        self.device_errors.extend(errors.iter().cloned());
+        let excess = self
+            .device_errors
+            .len()
+            .saturating_sub(Self::DEVICE_ERRORS_KEPT);
+        self.device_errors.drain(..excess);
+    }
+
     pub fn on_freezes(
         &mut self,
         ctx: &mut impl MonitorContext,
@@ -125,10 +141,13 @@ impl UiFreeze {
             }
         }
 
-        let states = ongoing
+        // Oldest first: an incident has to be finished before the next one begins.
+        let mut states: Vec<(&Freeze, bool)> = ongoing
             .iter()
             .map(|f| (f, true))
-            .chain(completed.iter().map(|f| (f, false)));
+            .chain(completed.iter().map(|f| (f, false)))
+            .collect();
+        states.sort_by(|a, b| a.0.ts_start.total_cmp(&b.0.ts_start));
         for (f, frozen) in states {
             if self.worth_reporting(ctx, f) {
                 self.record(ctx, f, frozen);
@@ -155,6 +174,11 @@ impl UiFreeze {
 
     /// Add a freeze to the current incident, or start a new one with it.
     fn record(&mut self, ctx: &mut impl MonitorContext, f: &Freeze, frozen: bool) {
+        let is_over_before = |i: &Incident| f.ts_end < i.ts_start - Self::INCIDENT_GAP_SEC;
+        if self.incident.as_ref().is_some_and(is_over_before) {
+            self.record_earlier(ctx, f, frozen);
+            return;
+        }
         let (cause, metrics) = self.classify(ctx, f);
         let victim = Victim {
             key: (f.source.clone(), f.hwnd),
@@ -163,9 +187,9 @@ impl UiFreeze {
             cause,
             metrics,
         };
+        // As long as a window may still be frozen, the incident is not over.
         let same_incident = self.incident.as_ref().is_some_and(|i| {
-            f.ts_start <= i.ts_end + Self::INCIDENT_GAP_SEC
-                && f.ts_end >= i.ts_start - Self::INCIDENT_GAP_SEC
+            f.ts_start <= i.ts_end + Self::INCIDENT_GAP_SEC || i.victims.iter().any(|v| v.frozen)
         });
         if !same_incident {
             if let Some(ended) = self.incident.as_ref().map(|i| i.ts_end) {
@@ -217,6 +241,28 @@ impl UiFreeze {
                 victims,
             });
         }
+    }
+
+    /// Report a freeze that only became known after the next incident began, without touching
+    /// that one.
+    fn record_earlier(&self, ctx: &mut impl MonitorContext, f: &Freeze, frozen: bool) {
+        if frozen {
+            return; // It is reported once it is over.
+        }
+        let (cause, metrics) = self.classify(ctx, f);
+        let victim = Victim {
+            key: (f.source.clone(), f.hwnd),
+            frozen,
+            freeze: f.clone(),
+            cause,
+            metrics,
+        };
+        let severe = ctx.cfg().ui_severe_freeze_sec;
+        let (sev, title, details) = describe(&[victim], f.ts_start, f.ts_end, severe);
+        ctx.with_events(|es| {
+            let mut ev = es.open("ui_freeze", sev, &title, f.ts_start, details, true);
+            es.close(&mut ev, f.ts_end, None, None, None);
+        });
     }
 
     /// Close the incident at its own end, or at `now` if something is still frozen.
@@ -340,6 +386,26 @@ impl UiFreeze {
                 ),
                 Basis::System,
             ));
+        }
+        let device_error = |class: DeviceClass| {
+            self.device_errors.iter().rev().find(|e| {
+                e.class == class
+                    && e.ts >= f.ts_start - Self::DEVICE_ERROR_SEC
+                    && e.ts <= f.ts_end + Self::DEVICE_ERROR_SEC
+            })
+        };
+        for (class, code) in [
+            (DeviceClass::Graphics, "gpu_driver_reset"),
+            (DeviceClass::Disk, "disk_error"),
+            (DeviceClass::FileSystem, "disk_error"),
+        ] {
+            if let Some(e) = device_error(class) {
+                found.push((
+                    code,
+                    format!("{}: {} (System log: {})", e.device, e.what, e.record),
+                    Basis::System,
+                ));
+            }
         }
         if dpc + isr >= ctx.cfg().dpc_storm_pct || dpc_core >= DpcStorm::CORE_WARN_PCT {
             found.push((

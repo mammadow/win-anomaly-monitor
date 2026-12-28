@@ -3,13 +3,14 @@
 //! can optionally hand the same data to a language model (see [`call_llm`]).
 
 use crate::config::MonitorConfig;
+use crate::detector::pct_str;
 use crate::events::{fmt_duration, severity_rank};
 use crate::features::{fmt_bytes, get_metric, nanmedian, percentile, MetricMap};
 use crate::sampler::unix_now;
 use crate::storage::{EventRecord, Storage};
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 pub const SYSTEM_PROMPT: &str = "\
@@ -131,6 +132,22 @@ pub fn summarise_samples(samples: &[MetricMap], ref_ts: f64) -> Value {
                 "p95": (p95 * 100.0).round() / 100.0,
                 "max": (max * 100.0).round() / 100.0,
             }),
+        );
+    }
+
+    let clocks: Vec<f64> = samples
+        .iter()
+        .map(|s| get_metric(s, "cpu_mhz"))
+        .filter(|v| v.is_finite())
+        .collect();
+    let min = clocks.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = clocks.iter().copied().fold(0.0, f64::max);
+    // Up to version 4.3 it was always the nominal clock.
+    if max > min {
+        let mean = clocks.iter().sum::<f64>() / clocks.len() as f64;
+        metrics.insert(
+            "cpu_mhz".to_string(),
+            json!({ "min": min.round(), "mean": mean.round(), "max": max.round() }),
         );
     }
 
@@ -468,7 +485,22 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                         proc_name
                     ));
                 }
-                "dpc_storm" | "scheduler_starvation" => {
+                "gpu_driver_reset" => {
+                    actions.push("The graphics card stopped responding for a moment and its driver restarted it; nothing can be drawn during that time. Look at the `device_error` event of the same minute for the details.".to_string());
+                    actions.push("If it repeats, install the current graphics driver, undo any GPU tuning, and run fewer programs at once that need a lot of video memory.".to_string());
+                }
+                "disk_error" => {
+                    actions.push("A disk failed to read or write at that moment, and the program had to wait for it. Look at the `device_error` event of the same minute: it names the disk.".to_string());
+                    actions.push("Back up that disk before anything else, then check its health, cable and port.".to_string());
+                }
+                "scheduler_starvation" => {
+                    actions.push("Not even a thread with high priority got to run, so the reason lies below the programs: drivers or the firmware. Update the BIOS and the chipset, graphics, network and storage drivers.".to_string());
+                    actions.push("If the CPU load was near 100% (`concurrent.cpu_pct`), look for a program with real-time priority in `concurrent.activity.top_cpu`.".to_string());
+                }
+                "cpu_saturation" => {
+                    actions.push("Other programs used all processors (`concurrent.activity.top_cpu`). Let heavy background jobs use fewer workers, or lower their priority (Task Manager → Details → Set priority → Below normal).".to_string());
+                }
+                "dpc_storm" => {
                     actions.push("Update network (Wi-Fi/Ethernet), GPU, and storage NVMe drivers; high DPC/ISR latency preempts user-mode threads.".to_string());
                     actions.push("Disable PCIe Link State Power Management or USB selective suspend if stalls correlate with device wakeups.".to_string());
                 }
@@ -867,10 +899,11 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     .to_string(),
             );
             if commit_bound {
-                actions.push(
-                    "Increase the Windows pagefile initial/max size (e.g. 16384–32768 MB on your NVMe C: drive) so Commit Limit does not starve while physical RAM is free."
+                actions.push(match (d["ram_gb"].as_f64(), d["page_file_gb"].as_f64()) {
+                    (Some(ram_gb), Some(page_gb)) => page_file_advice(ram_gb, page_gb),
+                    _ => "Increase the Windows pagefile initial/max size (e.g. 16384–32768 MB on your NVMe C: drive) so Commit Limit does not starve while physical RAM is free."
                         .to_string(),
-                );
+                });
             } else {
                 actions.push("Ensure Windows pagefile is system-managed on a fast NVMe drive with at least 15 GB free space.".to_string());
             }
@@ -879,8 +912,9 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
             let score = d["peak_score"].as_f64().unwrap_or(0.0);
             if let Some(rarity) = d["rarity_pct"].as_f64() {
                 root_cause.push(format!(
-                    "Adaptive kNN detector flagged a resource regime rarer than {:.2}% of your historical baseline (peak LOF score {:.2}).",
-                    rarity, score
+                    "Adaptive kNN detector flagged a resource regime rarer than {} of your historical baseline (peak LOF score {:.2}).",
+                    pct_str(rarity / 100.0),
+                    score
                 ));
             } else if let Some(r_str) = d["rarity"].as_str() {
                 root_cause.push(format!(
@@ -1028,6 +1062,12 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     "Ensure laptop vents are unobstructed and fan curves are functioning."
                         .to_string(),
                 );
+            } else if clients.is_empty() {
+                root_cause.push(format!(
+                    "The discrete GPU stayed awake on battery (~{:.1} W) with almost nothing to do. No program using it was found.",
+                    pwr
+                ));
+                actions.push("If a monitor is connected to a port that belongs to the discrete GPU, it cannot sleep; otherwise restart the PC and see whether it falls asleep then.".to_string());
             } else {
                 root_cause.push(format!(
                     "Discrete GPU was held awake in P-state on battery power (~{:.1} W idle drain) by `{}` despite <5% GPU utilization.",
@@ -1044,16 +1084,20 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
             let proc_name = d["process"].as_str().unwrap_or("unknown");
             let pid = d["pid"].as_u64().unwrap_or(0);
             let cores = d["avg_cores"].as_f64().unwrap_or(0.0);
+            let which = match d["processes"].as_u64() {
+                Some(n) if n > 1 => format!("{} processes, PID {} the busiest", n, pid),
+                _ => format!("PID {}", pid),
+            };
             root_cause.push(format!(
-                "`{}` (PID {}) consumed an average of {:.2} CPU cores continuously in the background for {} without an active foreground window.",
+                "`{}` ({}) consumed an average of {:.2} CPU cores continuously in the background for {} without an active foreground window.",
                 proc_name,
-                pid,
+                which,
                 cores,
                 fmt_duration(dur)
             ));
             actions.push(format!(
-                "Inspect `{}` (PID {}) in `resmon top` or Task Manager; terminate it if stuck or add it to `ignore_processes` in `config.toml` if expected.",
-                proc_name, pid
+                "Inspect `{}` ({}) in `resmon top` or Task Manager; terminate it if stuck or add it to `ignore_processes` in `config.toml` if expected.",
+                proc_name, which
             ));
         }
         "upload_burst" => {
@@ -1123,13 +1167,17 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
             let available = detail_f64(d, &["ports_available"]).unwrap_or(16384.0);
             let refused = detail_f64(d, &["refused_tcp"]).unwrap_or(0.0)
                 + detail_f64(d, &["refused_udp"]).unwrap_or(0.0);
+            // Whoever holds the few ports in use now did not cause the refusal.
+            let passing = refused > 0.0 && detail_f64(d, &["peak_pct"]).unwrap_or(0.0) < 50.0;
             root_cause.push(format!(
                 "Programs held {:.0} TCP and {:.0} UDP ports of the {:.0} that Windows hands out for each.",
                 detail_f64(d, &["tcp_ports"]).unwrap_or(0.0),
                 detail_f64(d, &["udp_ports"]).unwrap_or(0.0),
                 available
             ));
-            root_cause.push(if refused > 0.0 {
+            root_cause.push(if passing {
+                format!("Windows refused a program a port {:.0} time(s) because all were taken, but nearly all were free when they were counted a moment later. One connection failed; most programs simply try again.", refused)
+            } else if refused > 0.0 {
                 format!("Windows refused a port {:.0} time(s): new connections failed in every program, although the network itself worked.", refused)
             } else {
                 "Once none is left, new connections fail in every program, although the network itself works.".to_string()
@@ -1151,7 +1199,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     )
                 })
                 .collect();
-            if !holders.is_empty() {
+            if !holders.is_empty() && !passing {
                 evidence.push(format!("Ports by program: {}.", holders.join(", ")));
             }
             let closed = detail_f64(d, &["time_wait_ports"]).unwrap_or(0.0);
@@ -1173,7 +1221,7 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     )
                 })
                 .collect();
-            if !remotes.is_empty() {
+            if !remotes.is_empty() && !passing {
                 evidence.push(format!(
                     "{:.0} ports belonged to closed connections (TIME_WAIT), most of them to {}.",
                     closed,
@@ -1181,7 +1229,10 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                 ));
             }
 
-            if closed > top_ports {
+            if passing {
+                actions.push("If no program complained, there is nothing to do. Windows does not record which program was refused.".to_string());
+                actions.push("If it happens often, look at what was started just before: port scanners, torrent clients, test tools and virtual machines ask for many ports at once.".to_string());
+            } else if closed > top_ports {
                 actions.push("A program opens a new connection for every request, and each one blocks its port for up to two minutes after closing. Find the client of the address above and let it reuse connections (keep-alive, a connection pool).".to_string());
             } else if let Some(name) = top["name"].as_str() {
                 actions.push(format!(
@@ -1189,11 +1240,67 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
                     name
                 ));
             }
-            if refused > 0.0 && detail_f64(d, &["peak_pct"]).unwrap_or(0.0) < 50.0 {
-                actions.push("Most ports were free again when they were counted, so the shortage was short: look for a program that opens many connections at once, such as a port scanner, a torrent client or a test tool.".to_string());
-            }
             actions
                 .push("`netstat -anoq` lists every port with the PID that holds it.".to_string());
+        }
+        "device_error" => {
+            let device = d["device"].as_str().unwrap_or("a device");
+            root_cause.push(format!(
+                "Windows wrote {} error(s) of `{}` to its System log.",
+                d["count"].as_u64().unwrap_or(1),
+                device
+            ));
+            for e in d["errors"].as_array().into_iter().flatten() {
+                evidence.push(format!(
+                    "{} × {}: {}.",
+                    e["count"].as_u64().unwrap_or(1),
+                    e["record"].as_str().unwrap_or("?"),
+                    e["what"].as_str().unwrap_or("?")
+                ));
+            }
+            let check_health = "Check its health with the manufacturer's tool, or with `Get-PhysicalDisk | Get-StorageReliabilityCounter` in an elevated PowerShell.";
+            match d["class"].as_str().unwrap_or("") {
+                "graphics" => {
+                    root_cause.push("Until the driver has restarted the GPU, the screen can stand still, and programs that use the GPU can crash or lose their work.".to_string());
+                    if let Some(vram) = samples["gpu_vram_pct"]["max"].as_f64() {
+                        evidence.push(format!("Video memory was up to {:.0}% full.", vram));
+                        if vram >= 90.0 {
+                            actions.push("Leave some video memory free: run fewer GPU jobs at once, or smaller ones.".to_string());
+                        }
+                    }
+                    actions.push("Install the current graphics driver. If the errors began with an update, go back to the version before it.".to_string());
+                    actions.push("Undo any overclocking or undervolting of the GPU, and check how hot it gets under load.".to_string());
+                }
+                "disk" => {
+                    root_cause.push("Programs that needed this disk had to wait or got an error. Repeated errors often come before a disk, its cable or its port fails for good.".to_string());
+                    actions.push("Back up what matters on this disk now.".to_string());
+                    actions.push(check_health.to_string());
+                    actions.push("External disk: try another cable and another port, without a hub. Internal disk: reseat it and update its firmware.".to_string());
+                }
+                "file_system" => {
+                    root_cause.push("Files that were being written at that moment can be incomplete, although the program that wrote them got no error.".to_string());
+                    actions.push("Back up what matters on this drive now, and check the files written at that time.".to_string());
+                    actions
+                        .push("Run `chkdsk <drive>: /scan` in an elevated terminal.".to_string());
+                    actions.push(check_health.to_string());
+                }
+                "network" => {
+                    root_cause.push(
+                        "Connections break off while the adapter or its driver restarts."
+                            .to_string(),
+                    );
+                    actions.push(
+                        "Install the current driver from the maker of the adapter or of the PC."
+                            .to_string(),
+                    );
+                    actions.push("If the adapter is missing afterwards, shut Windows down with the Shift key held and unplug the charger for a moment: a normal shutdown does not take all power from it.".to_string());
+                }
+                _ => {
+                    root_cause.push("The hardware itself reported this. A corrected error does no harm, but many of them mean that a part works at its limit.".to_string());
+                    actions.push("Undo any tuning of processor and memory (overclocking, undervolting, XMP), and update the BIOS.".to_string());
+                    actions.push("Event Viewer → Windows Logs → System shows which part each of the records above is about.".to_string());
+                }
+            }
         }
         "low_disk_space" => {
             let free_gb = detail_f64(d, &["disk_free_gb", "free_gb"]).unwrap_or(0.0);
@@ -1225,11 +1332,19 @@ pub fn offline_explain_event(ctx: &Value, question: Option<&str>) -> String {
             let commit_part = commit_max
                 .map(|c| format!(", Commit max {:.1}%", c))
                 .unwrap_or_default();
+            let clock = &samples["cpu_mhz"];
+            let clock_part = match (clock["min"].as_f64(), clock["max"].as_f64()) {
+                (Some(min), Some(max)) => {
+                    format!(" at {:.1} to {:.1} GHz", min / 1000.0, max / 1000.0)
+                }
+                _ => String::new(),
+            };
             evidence.push(format!(
-                "Window sample stats ({}s around event): CPU mean {:.1}% / max {:.1}%, RAM max {:.1}%{}, DPC max {:.1}%.",
+                "Window sample stats ({}s around event): CPU mean {:.1}% / max {:.1}%{}, RAM max {:.1}%{}, DPC max {:.1}%.",
                 ctx["sample_summary"]["span_sec"].as_f64().unwrap_or(0.0).round(),
                 cpu_m["mean"].as_f64().unwrap_or(0.0),
                 cpu_m["max"].as_f64().unwrap_or(0.0),
+                clock_part,
                 samples["ram_pct"]["max"].as_f64().unwrap_or(0.0),
                 commit_part,
                 dpc_max
@@ -1458,9 +1573,10 @@ pub fn explain_event(
     }))
 }
 
-pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<EventRecord> {
+/// The kinds of events a question is about.
+fn question_kinds(question: &str) -> Vec<&'static str> {
     let q = question.to_ascii_lowercase();
-    let keyword_map: &[(&str, &[&str])] = &[
+    let keyword_map: &[(&'static str, &[&str])] = &[
         (
             "ui_freeze",
             &[
@@ -1538,6 +1654,13 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
             "low_disk_space",
             &["disk", "space", "storage", "drive", "free"],
         ),
+        (
+            "device_error",
+            &[
+                "device", "hardware", "error", "driver", "disk", "drive", "ssd", "usb", "gpu",
+                "graphics", "wifi", "wi-fi", "network", "corrupt", "damaged", "lost",
+            ],
+        ),
         ("background_cpu", &["background", "cpu", "fan", "spinning"]),
         (
             "anomaly",
@@ -1552,7 +1675,7 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
         .filter(|t| !t.is_empty())
         .collect();
     let mentions = |w: &str| {
-        if w.contains(' ') {
+        if w.contains([' ', '-']) {
             q.contains(w)
         } else {
             tokens.iter().any(|t| {
@@ -1561,25 +1684,22 @@ pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<Even
             })
         }
     };
-    let mut matched_kinds = Vec::new();
-    for (k, words) in keyword_map {
-        if words.iter().any(|w| mentions(w)) {
-            matched_kinds.push(*k);
-        }
-    }
-    if matched_kinds.is_empty() {
-        return events.iter().take(10).cloned().collect();
-    }
-    let filtered: Vec<EventRecord> = events
+    keyword_map
         .iter()
-        .filter(|e| matched_kinds.contains(&e.kind.as_str()))
+        .filter(|(_, words)| words.iter().any(|w| mentions(w)))
+        .map(|(kind, _)| *kind)
+        .collect()
+}
+
+/// The events a question is about: all of them if it names no particular problem, none if
+/// nothing like it was recorded.
+pub fn match_question_events(events: &[EventRecord], question: &str) -> Vec<EventRecord> {
+    let kinds = question_kinds(question);
+    events
+        .iter()
+        .filter(|e| kinds.is_empty() || kinds.contains(&e.kind.as_str()))
         .cloned()
-        .collect();
-    if filtered.is_empty() {
-        events.iter().take(10).cloned().collect()
-    } else {
-        filtered.into_iter().take(15).collect()
-    }
+        .collect()
 }
 
 pub fn ask_question(
@@ -1589,6 +1709,7 @@ pub fn ask_question(
     hours: f64,
     force_offline: bool,
 ) -> Value {
+    const LISTED: usize = 5;
     let since = unix_now() - hours * 3600.0;
     let events = storage.query_events(since, None, 2000);
     let matched = match_question_events(&events, question);
@@ -1598,13 +1719,17 @@ pub fn ask_question(
         .and_then(|e| build_event_context(storage, cfg, Some(e.id), None));
 
     let matched_json: Vec<Value> = matched.iter().take(10).map(event_record_to_json).collect();
-    let payload = json!({
+    let mut payload = json!({
         "question": question,
         "lookback_hours": hours,
         "total_events_in_window": events.len(),
         "matching_events": matched_json,
         "most_recent_match_context": top_ctx,
     });
+    if matched.is_empty() {
+        let others = events.iter().take(LISTED).map(event_record_to_json);
+        payload["events_about_something_else"] = Value::Array(others.collect());
+    }
 
     let mut note = Value::Null;
     if !force_offline {
@@ -1625,22 +1750,36 @@ pub fn ask_question(
         }
     }
 
-    if matched.is_empty() {
-        return json!({
-            "engine": "offline-rca",
-            "answer": format!("No events recorded in the last {:.1} hours matching \"{}\".", hours, question),
-            "note": note,
-            "matched_events": 0,
-        });
-    }
-
-    let mut lines = vec![format!(
-        "Found {} relevant event(s) in the last {:.1} hours for \"{}\":",
-        matched.len(),
-        hours,
-        question
-    )];
-    for e in matched.iter().take(5) {
+    let kinds = question_kinds(question);
+    let (heading, listed) = if events.is_empty() {
+        (
+            format!("Nothing was recorded in the last {} h.", hours),
+            &events,
+        )
+    } else if matched.is_empty() {
+        let heading = format!(
+            "Nothing about that was recorded in the last {} h (no {} events). What was recorded, latest first:",
+            hours,
+            kinds.join(", ")
+        );
+        (heading, &events)
+    } else if kinds.is_empty() {
+        let heading = format!(
+            "{} event(s) in the last {} h, latest first:",
+            events.len(),
+            hours
+        );
+        (heading, &matched)
+    } else {
+        let heading = format!(
+            "{} event(s) about that in the last {} h, latest first:",
+            matched.len(),
+            hours
+        );
+        (heading, &matched)
+    };
+    let mut lines = vec![heading];
+    for e in listed.iter().take(LISTED) {
         lines.push(format!(
             "  • #{} [{}] {} ({}): {}",
             e.id,
@@ -1650,9 +1789,16 @@ pub fn ask_question(
             e.title
         ));
     }
+    if listed.len() > LISTED {
+        lines.push(format!(
+            "  … and {} more, see `resmon report -H {}`",
+            listed.len() - LISTED,
+            hours
+        ));
+    }
     if let Some(ref tc) = top_ctx {
         lines.push(String::new());
-        lines.push("--- Most recent matching event ---".to_string());
+        lines.push("--- The latest of them ---".to_string());
         lines.push(offline_explain_event(tc, Some(question)));
     }
     json!({
@@ -1683,6 +1829,23 @@ fn is_core_windows_process(name: &str) -> bool {
     )
 }
 
+/// How far to raise the page file after commit ran out while RAM was free.
+fn page_file_advice(ram_gb: f64, page_gb: f64) -> String {
+    let wanted = if page_gb < ram_gb {
+        ram_gb
+    } else {
+        page_gb * 1.5
+    };
+    let wanted = (wanted / 8.0).ceil() * 8.0;
+    format!(
+        "Windows can promise programs as much memory as RAM and page file have together, here {:.0} + {:.0} GB. Raise the maximum size of the page file to {:.0} GB ({:.0} MB) on a fast internal drive: Settings → System → About → Advanced system settings → Performance → Settings → Advanced → Virtual memory.",
+        ram_gb,
+        page_gb,
+        wanted,
+        wanted * 1024.0
+    )
+}
+
 fn core_process_leak_advice(name: &str) -> String {
     format!(
         "`{}` is part of Windows and must not be ended. Reboot to release what it holds. If it grows again, look for a driver or security product that was installed or updated recently.",
@@ -1694,7 +1857,18 @@ fn core_process_leak_advice(name: &str) -> String {
 pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -> Value {
     let now = unix_now();
     let since = now - hours * 3600.0;
-    let events = storage.query_events(since, None, 10_000);
+    let mut events = storage.query_events(since, None, 10_000);
+    let peak_pct = |e: &EventRecord| detail_f64(&e.details, &["peak_pct"]).unwrap_or(0.0);
+    for e in &mut events {
+        // Up to version 4.3, every refused port was critical.
+        if e.kind == "port_exhaustion"
+            && e.severity == "critical"
+            && peak_pct(e) < cfg.ports_high_pct
+        {
+            e.severity = "warning".to_string();
+        }
+    }
+    let events = events;
 
     let mut by_kind: HashMap<String, Vec<&EventRecord>> = HashMap::new();
     let mut crit_count = 0usize;
@@ -1705,7 +1879,7 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
         }
     }
 
-    let mut findings = Vec::new();
+    let mut findings: Vec<Value> = Vec::new();
     let mut actions = Vec::new();
 
     if let Some(crashes) = by_kind.get("system_crash") {
@@ -1740,8 +1914,39 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
         ));
     }
 
+    if let Some(errors) = by_kind.get("device_error") {
+        let mut by_device: BTreeMap<&str, Vec<&EventRecord>> = BTreeMap::new();
+        for e in errors {
+            let device = e.details["device"].as_str().unwrap_or("A device");
+            by_device.entry(device).or_default().push(e);
+        }
+        for (device, episodes) in by_device {
+            let worst = episodes
+                .iter()
+                .max_by_key(|e| (severity_rank(&e.severity), e.details["count"].as_u64()))
+                .unwrap_or(&episodes[0]);
+            let summary = if episodes.len() == 1 {
+                worst.title.clone()
+            } else {
+                format!("{}, and {} more like it", worst.title, episodes.len() - 1)
+            };
+            findings.push(json!({
+                "severity": worst.severity,
+                "category": "device_error",
+                "summary": summary,
+                "event_id": worst.id,
+            }));
+            if severity_rank(&worst.severity) >= 1 {
+                actions.push(format!(
+                    "Run `resmon explain {}` for what to do about the errors of {}.",
+                    worst.id, device
+                ));
+            }
+        }
+    }
+
     if let Some(hleaks) = by_kind.get("handle_leak") {
-        let mut by_proc: HashMap<String, &EventRecord> = HashMap::new();
+        let mut by_proc: BTreeMap<String, &EventRecord> = BTreeMap::new();
         for e in hleaks {
             let p = e
                 .details
@@ -1782,7 +1987,7 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
     }
 
     if let Some(mleaks) = by_kind.get("memory_leak") {
-        let mut by_proc: HashMap<String, &EventRecord> = HashMap::new();
+        let mut by_proc: BTreeMap<String, &EventRecord> = BTreeMap::new();
         for e in mleaks {
             let p = e
                 .details
@@ -1885,7 +2090,8 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
         let core = dpc
             .iter()
             .filter_map(|e| e.details["dpc_max_core_pct"].as_f64())
-            .fold(0.0f64, f64::max);
+            // Up to version 4.3 it could be more.
+            .fold(0.0f64, |max, pct| max.max(pct.min(100.0)));
         findings.push(json!({
             "severity": sev,
             "category": "dpc_storm",
@@ -2002,33 +2208,47 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
     }
 
     if let Some(pe) = by_kind.get("port_exhaustion") {
-        let refused = pe
-            .iter()
-            .filter(|e| {
-                detail_f64(&e.details, &["refused_tcp"]).unwrap_or(0.0)
-                    + detail_f64(&e.details, &["refused_udp"]).unwrap_or(0.0)
-                    > 0.0
-            })
-            .count();
+        let refusals = |e: &EventRecord| {
+            detail_f64(&e.details, &["refused_tcp"]).unwrap_or(0.0)
+                + detail_f64(&e.details, &["refused_udp"]).unwrap_or(0.0)
+        };
+        let refused: f64 = pe.iter().map(|e| refusals(e)).sum();
         let worst = pe
             .iter()
-            .max_by_key(|e| severity_rank(&e.severity))
+            .max_by(|a, b| {
+                let rank = |e: &EventRecord| severity_rank(&e.severity);
+                rank(a)
+                    .cmp(&rank(b))
+                    .then(peak_pct(a).total_cmp(&peak_pct(b)))
+            })
             .unwrap_or(&pe[0]);
+        let peak = pe.iter().map(|e| peak_pct(e)).fold(0.0, f64::max);
+        let summary = if refused > 0.0 && peak < cfg.ports_high_pct {
+            format!(
+                "Windows refused a program a network port {} time(s), although at most {} were in use; nothing to do unless a program complained",
+                refused,
+                pct_str(peak / 100.0)
+            )
+        } else {
+            format!(
+                "{} event(s) about network ports, {} of them with a refused connection: {}",
+                pe.len(),
+                pe.iter().filter(|e| refusals(e) > 0.0).count(),
+                worst.title
+            )
+        };
         findings.push(json!({
             "severity": worst.severity,
             "category": "port_exhaustion",
-            "summary": format!(
-                "Network ports ran short {} time(s), {} of them with failed connections: {}",
-                pe.len(),
-                refused,
-                worst.title
-            ),
+            "summary": summary,
             "event_id": worst.id,
         }));
-        actions.push(format!(
-            "Run `resmon explain {}` to see which program used up the network ports.",
-            worst.id
-        ));
+        if peak_pct(worst) >= 50.0 {
+            actions.push(format!(
+                "Run `resmon explain {}` to see which program used up the network ports.",
+                worst.id
+            ));
+        }
     }
 
     if let Some(ub) = by_kind.get("upload_burst") {
@@ -2076,12 +2296,15 @@ pub fn audit_system_health(storage: &Storage, cfg: &MonitorConfig, hours: f64) -
         }));
     }
 
-    let has_crit_finding = findings
+    let worst = findings
         .iter()
-        .any(|f| f["severity"].as_str() == Some("critical"));
-    let status = if crit_count > 0 || has_crit_finding {
+        .filter_map(|f| f["severity"].as_str())
+        .map(severity_rank)
+        .max()
+        .unwrap_or(0);
+    let status = if crit_count > 0 || worst >= severity_rank("critical") {
         "CRITICAL"
-    } else if !findings.is_empty() {
+    } else if worst >= severity_rank("warning") {
         "WARNING"
     } else {
         "HEALTHY"

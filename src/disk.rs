@@ -9,9 +9,11 @@
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use crate::winapi::{BOOL, DWORD, HANDLE};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const IOCTL_DISK_PERFORMANCE: DWORD = 0x0007_0020;
@@ -20,11 +22,15 @@ const FILE_SHARE_READ_WRITE: DWORD = 0x3;
 const OPEN_EXISTING: DWORD = 3;
 /// `BusTypeVirtual` and `BusTypeFileBackedVirtual`: a mounted VHD(X), e.g. of WSL.
 const VIRTUAL_BUS_TYPES: [u32; 2] = [14, 15];
-/// `STORAGE_DEVICE_DESCRIPTOR.BusType`.
+/// Offsets in `STORAGE_DEVICE_DESCRIPTOR`.
+const DESCRIPTOR_VENDOR_OFFSET: usize = 12;
+const DESCRIPTOR_PRODUCT_OFFSET: usize = 16;
 const DESCRIPTOR_BUS_TYPE: usize = 28;
 
 const MAX_DISKS: u32 = 32;
 const RESCAN_EVERY: Duration = Duration::from_secs(60);
+/// Rates over a shorter time are mostly noise.
+const MIN_ELAPSED: Duration = Duration::from_millis(250);
 
 #[repr(C)]
 struct DISK_PERFORMANCE {
@@ -115,10 +121,10 @@ impl Drive {
         }
     }
 
-    fn is_virtual(&self) -> bool {
+    fn descriptor(&self) -> Option<Descriptor> {
         // STORAGE_PROPERTY_QUERY { StorageDeviceProperty, PropertyStandardQuery }
         let query = [0u32; 3];
-        let mut buf = [0u32; 256];
+        let mut buf = [0u8; 1024];
         let mut n: DWORD = 0;
         let ok = unsafe {
             DeviceIoControl(
@@ -132,10 +138,86 @@ impl Drive {
                 null_mut(),
             )
         };
-        ok != 0
-            && n as usize >= DESCRIPTOR_BUS_TYPE + 4
-            && VIRTUAL_BUS_TYPES.contains(&buf[DESCRIPTOR_BUS_TYPE / 4])
+        (ok != 0)
+            .then(|| Descriptor::parse(&buf[..(n as usize).min(buf.len())]))
+            .flatten()
     }
+}
+
+/// What a disk says about itself.
+#[derive(Debug, Clone, PartialEq)]
+struct Descriptor {
+    model: String,
+    bus: u32,
+}
+
+impl Descriptor {
+    fn parse(b: &[u8]) -> Option<Self> {
+        let word = |at: usize| Some(u32::from_le_bytes(*b.get(at..)?.first_chunk()?));
+        // Offset of a zero-terminated string, 0 if the disk does not have it.
+        let text = |at: usize| {
+            let start = word(at).filter(|&o| o != 0)? as usize;
+            let bytes = b.get(start..)?.split(|&c| c == 0).next()?;
+            Some(String::from_utf8_lossy(bytes).trim().to_string())
+        };
+        let vendor = text(DESCRIPTOR_VENDOR_OFFSET).unwrap_or_default();
+        let product = text(DESCRIPTOR_PRODUCT_OFFSET).unwrap_or_default();
+        let bus = word(DESCRIPTOR_BUS_TYPE)?;
+        // Some disks report the name of their interface as the vendor.
+        let model = if vendor.is_empty()
+            || product.starts_with(&vendor)
+            || matches!(vendor.as_str(), "NVMe" | "ATA" | "USB")
+        {
+            product
+        } else {
+            format!("{} {}", vendor, product)
+        };
+        Some(Self { model, bus })
+    }
+
+    fn is_virtual(&self) -> bool {
+        VIRTUAL_BUS_TYPES.contains(&self.bus)
+    }
+
+    fn label(&self) -> Option<String> {
+        let bus = match self.bus {
+            3 | 11 => Some("SATA"),
+            4 => Some("FireWire"),
+            7 => Some("USB"),
+            8 => Some("RAID"),
+            12 => Some("SD card"),
+            17 => Some("NVMe"),
+            _ => None,
+        };
+        match (self.model.as_str(), bus) {
+            ("", None) => None,
+            ("", Some(bus)) => Some(bus.to_string()),
+            (model, None) => Some(model.to_string()),
+            (model, Some(bus)) => Some(format!("{}, {}", model, bus)),
+        }
+    }
+}
+
+/// Names of the disks seen so far. A disk that causes trouble may be gone when it is asked for.
+static LABELS: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+
+fn remember(number: u32, descriptor: Option<&Descriptor>) {
+    if let Some(label) = descriptor.and_then(Descriptor::label) {
+        LABELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(number, label);
+    }
+}
+
+/// Model and connection of `\\.\PhysicalDriveN`, such as `Samsung T7, USB`.
+pub fn label(number: u32) -> Option<String> {
+    remember(
+        number,
+        Drive::open(number).and_then(|d| d.descriptor()).as_ref(),
+    );
+    let labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    labels.get(&number).cloned()
 }
 
 impl Drop for Drive {
@@ -209,21 +291,26 @@ pub struct DiskSampler {
 }
 
 impl DiskSampler {
-    /// Rates since the previous call; `None` on the first one or if no disk can be read.
+    /// Rates since the previous call; `None` on the first one, if no disk can be read, or if
+    /// the previous call was only a moment ago.
     pub fn sample(&mut self) -> Option<DiskRates> {
-        let now = Instant::now();
         if self
-            .scanned_at
-            .is_none_or(|t| now.duration_since(t) >= RESCAN_EVERY)
+            .prev
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() < MIN_ELAPSED)
         {
+            return None;
+        }
+        if self.scanned_at.is_none_or(|t| t.elapsed() >= RESCAN_EVERY) {
             self.disks = find_disks();
-            self.scanned_at = Some(now);
+            self.scanned_at = Some(Instant::now());
         }
         let cur: Vec<DiskCounters> = self
             .disks
             .iter()
             .filter_map(|&n| Drive::open(n)?.counters(n))
             .collect();
+        let now = Instant::now();
         if cur.is_empty() {
             self.prev = None;
             return None;
@@ -241,7 +328,11 @@ impl DiskSampler {
 /// would count their traffic twice; they are only used if there is nothing else.
 fn find_disks() -> Vec<u32> {
     let (virtual_disks, physical): (Vec<_>, Vec<_>) = (0..MAX_DISKS)
-        .filter_map(|n| Drive::open(n).map(|d| (n, d.is_virtual())))
+        .filter_map(|n| {
+            let descriptor = Drive::open(n)?.descriptor();
+            remember(n, descriptor.as_ref());
+            Some((n, descriptor.is_some_and(|d| d.is_virtual())))
+        })
         .partition(|&(_, is_virtual)| is_virtual);
     let chosen = if physical.is_empty() {
         virtual_disks
@@ -321,10 +412,44 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptor_gives_model_and_bus() {
+        let describe = |vendor: &[u8], product: &[u8], bus: u32| {
+            let mut b = vec![0u8; 36];
+            b[28..32].copy_from_slice(&bus.to_le_bytes());
+            for (at, text) in [(12, vendor), (16, product)] {
+                if !text.is_empty() {
+                    let offset = b.len() as u32;
+                    b[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+                    b.extend(text);
+                    b.push(0);
+                }
+            }
+            Descriptor::parse(&b).unwrap()
+        };
+        let label = |v: &[u8], p: &[u8], bus| describe(v, p, bus).label();
+        assert_eq!(
+            label(b"Samsung ", b"Portable SSD T7 ", 7).as_deref(),
+            Some("Samsung Portable SSD T7, USB")
+        );
+        assert_eq!(
+            label(b"NVMe", b"CT4000T700SSD5", 17).as_deref(),
+            Some("CT4000T700SSD5, NVMe")
+        );
+        assert_eq!(
+            label(b"", b"WDC WD40", 8).as_deref(),
+            Some("WDC WD40, RAID")
+        );
+        assert_eq!(label(b"", b"", 0), None);
+        assert!(describe(b"Msft", b"Virtual Disk", 15).is_virtual());
+        assert_eq!(Descriptor::parse(&[0; 20]), None);
+    }
+
+    #[test]
     fn reads_the_disks_of_this_machine() {
         let mut sampler = DiskSampler::default();
         assert!(sampler.sample().is_none(), "no rates before a second call");
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(sampler.sample().is_none(), "too soon after the first call");
+        std::thread::sleep(MIN_ELAPSED + Duration::from_millis(50));
         if let Some(r) = sampler.sample() {
             assert!(r.read_bps >= 0.0 && r.write_bps >= 0.0 && r.latency_ms >= 0.0);
         }

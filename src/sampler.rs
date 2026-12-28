@@ -1,10 +1,11 @@
-//! 1 Hz system-wide telemetry sampler (`SystemSampler`) and Optimus-aware
-//! NVIDIA GPU sampler (`GpuSampler`).
+//! 1 Hz system-wide telemetry sampler (`SystemSampler`).
 
 use crate::config::MonitorConfig;
 use crate::disk::{DiskRates, DiskSampler};
 use crate::features::MetricMap;
-use crate::winapi::{self, CoreTickTimes, NvmlClient, NvmlTelemetry};
+use crate::gpu::GpuSampler;
+use crate::network::NetworkSampler;
+use crate::winapi::{self, ClockTicks, CoreTickTimes};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DISK_FREE_TTL_SEC: f64 = 60.0;
@@ -25,100 +26,111 @@ pub fn mono_now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// Polls NVIDIA GPU metrics via dynamically loaded `nvml.dll` without waking
-/// an Optimus laptop dGPU from D3cold.
-pub struct GpuSampler {
-    client: Option<NvmlClient>,
-    awake_interval: f64,
-    asleep_interval: f64,
-    next_poll: f64,
-    next_retry_init: f64,
-    last: NvmlTelemetry,
+/// Counters move in steps, so that a rate over a shorter time says nothing.
+pub(crate) const MIN_ELAPSED_SEC: f64 = 0.25;
+
+/// The last reading of a counter and when it was taken.
+struct Baseline<T>(Option<(f64, T)>);
+
+impl<T> Baseline<T> {
+    /// Compare a new reading with the last one: `rate(before, now, seconds)`. `None` without a
+    /// reading to compare with, or if that is too recent. It is then kept for the next call.
+    fn advance<R>(
+        &mut self,
+        read: impl FnOnce() -> Option<T>,
+        rate: impl FnOnce(&T, &T, f64) -> R,
+    ) -> Option<R> {
+        let current = read();
+        let now = mono_now();
+        let Some(current) = current else {
+            self.0 = None;
+            return None;
+        };
+        let result = match self.0 {
+            Some((at, _)) if now - at < MIN_ELAPSED_SEC => return None,
+            Some((at, ref before)) => Some(rate(before, &current, now - at)),
+            None => None,
+        };
+        self.0 = Some((now, current));
+        result
+    }
 }
 
-impl GpuSampler {
-    const RETRY_INIT_SEC: f64 = 300.0;
+/// Processor load between two readings, in percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuLoad {
+    pub total: f64,
+    pub busiest_core: f64,
+    pub dpc: f64,
+    pub isr: f64,
+    /// DPC and interrupt time on the core that spent most on them.
+    pub dpc_busiest_core: f64,
+}
 
-    pub fn new(poll_when_awake_sec: f64, poll_when_asleep_sec: f64) -> Self {
-        let client = NvmlClient::try_new();
-        let last = if client.is_some() {
-            NvmlTelemetry::asleep()
-        } else {
-            NvmlTelemetry::absent()
-        };
-        let next_retry_init = if client.is_some() {
-            0.0
-        } else {
-            mono_now() + Self::RETRY_INIT_SEC
-        };
+impl CpuLoad {
+    const UNKNOWN: Self = Self {
+        total: f64::NAN,
+        busiest_core: f64::NAN,
+        dpc: f64::NAN,
+        isr: f64::NAN,
+        dpc_busiest_core: f64::NAN,
+    };
+
+    /// Windows only updates the counters of a core when something happens on it. After a quiet
+    /// second they may have moved by a single tick, so the time that really passed is what
+    /// counts, unless the counters are catching up and moved by more.
+    pub fn between(before: &[CoreTickTimes], now: &[CoreTickTimes], elapsed_sec: f64) -> Self {
+        if before.len() != now.len() || now.is_empty() {
+            return Self::UNKNOWN;
+        }
+        let elapsed = elapsed_sec * 1e7;
+        let (mut busy, mut dpc, mut isr, mut time) = (0.0, 0.0, 0.0, 0.0);
+        let (mut busiest_core, mut dpc_busiest_core) = (0.0f64, 0.0f64);
+        for (b, n) in before.iter().zip(now) {
+            let ticks = |b: i64, n: i64| (n - b).max(0) as f64;
+            // Kernel time includes idle time, and DPC and interrupt time.
+            let counted = ticks(b.kernel, n.kernel) + ticks(b.user, n.user);
+            let core_time = counted.max(elapsed);
+            let core_busy = (counted - ticks(b.idle, n.idle)).max(0.0);
+            let core_dpc = ticks(b.dpc, n.dpc);
+            let core_isr = ticks(b.interrupt, n.interrupt);
+            busiest_core = busiest_core.max(core_busy / core_time);
+            dpc_busiest_core = dpc_busiest_core.max((core_dpc + core_isr) / core_time);
+            busy += core_busy;
+            dpc += core_dpc;
+            isr += core_isr;
+            time += core_time;
+        }
+        let pct = |share: f64| (share * 100.0).clamp(0.0, 100.0);
         Self {
-            client,
-            awake_interval: poll_when_awake_sec,
-            asleep_interval: poll_when_asleep_sec,
-            next_poll: 0.0,
-            next_retry_init,
-            last,
-        }
-    }
-
-    pub fn available(&self) -> bool {
-        self.client.is_some()
-    }
-
-    pub fn sample(&mut self, now: f64) -> NvmlTelemetry {
-        if self.client.is_none() {
-            if now >= self.next_retry_init {
-                self.client = NvmlClient::try_new();
-                if self.client.is_some() {
-                    self.last = NvmlTelemetry::asleep();
-                    self.next_poll = 0.0;
-                } else {
-                    self.next_retry_init = now + Self::RETRY_INIT_SEC;
-                    return NvmlTelemetry::absent();
-                }
-            } else {
-                return self.last;
-            }
-        }
-        let Some(ref client) = self.client else {
-            return self.last;
-        };
-        if now < self.next_poll {
-            return self.last;
-        }
-        let t = client.query_telemetry();
-        let interval = if t.gpu_awake >= 0.5 {
-            self.awake_interval
-        } else {
-            self.asleep_interval
-        };
-        self.next_poll = now + interval;
-        self.last = t;
-        t
-    }
-
-    pub fn client_pids(&self) -> Vec<u32> {
-        let Some(ref client) = self.client else {
-            return Vec::new();
-        };
-        if self.last.gpu_awake >= 0.5 {
-            client.client_pids()
-        } else {
-            Vec::new()
+            total: pct(busy / time),
+            busiest_core: pct(busiest_core),
+            dpc: pct(dpc / time),
+            isr: pct(isr / time),
+            dpc_busiest_core: pct(dpc_busiest_core),
         }
     }
 }
 
-/// Collects one system-wide telemetry dict per `sample()` call (~1 Hz).
+/// Speed of the processors between two readings, in percent of the base clock: an average over
+/// the time they worked. NaN if they did not.
+pub fn clock_pct(before: &ClockTicks, now: &ClockTicks) -> f64 {
+    let busy = now.busy.saturating_sub(before.busy) as f64;
+    let busy_x_pct = now.busy_x_pct.saturating_sub(before.busy_x_pct) as f64;
+    busy_x_pct / busy
+}
+
+/// Collects one system-wide telemetry dict per `sample()` call (~1 Hz). What cannot be read
+/// is NaN.
 pub struct SystemSampler {
     pub user_idle_after_sec: f64,
     pub gpu: GpuSampler,
     disks: DiskSampler,
-    prev_t: f64,
-    prev_cpu_cores: Option<Vec<CoreTickTimes>>,
-    prev_dpc_cores: Option<Vec<CoreTickTimes>>,
-    prev_hard_faults: Option<u32>,
-    prev_net: Option<(u64, u64)>,
+    cores: Baseline<Vec<CoreTickTimes>>,
+    clock: Baseline<ClockTicks>,
+    base_clock_mhz: f64,
+    hard_faults: Baseline<u32>,
+    network: NetworkSampler,
     disk_free_gb: f64,
     disk_free_at: f64,
 }
@@ -129,11 +141,11 @@ impl SystemSampler {
             user_idle_after_sec: cfg.user_idle_after_sec,
             gpu: GpuSampler::new(cfg.gpu_poll_when_awake_sec, cfg.gpu_poll_when_asleep_sec),
             disks: DiskSampler::default(),
-            prev_t: mono_now(),
-            prev_cpu_cores: winapi::per_core_times(),
-            prev_dpc_cores: winapi::per_core_times(),
-            prev_hard_faults: winapi::hard_fault_count(),
-            prev_net: winapi::network_octets(),
+            cores: Baseline(None),
+            clock: Baseline(None),
+            base_clock_mhz: winapi::base_clock_mhz().unwrap_or(f64::NAN),
+            hard_faults: Baseline(None),
+            network: NetworkSampler::default(),
             disk_free_gb: f64::NAN,
             disk_free_at: 0.0,
         };
@@ -143,57 +155,58 @@ impl SystemSampler {
 
     /// Re-prime rate baselines (called at startup and after system sleep/resume).
     pub fn prime(&mut self) {
-        self.prev_t = mono_now();
-        let cores = winapi::per_core_times();
-        self.prev_cpu_cores = cores.clone();
-        self.prev_dpc_cores = cores;
-        self.prev_hard_faults = winapi::hard_fault_count();
-        self.prev_net = winapi::network_octets();
+        self.cores = Baseline(None);
+        self.clock = Baseline(None);
+        self.hard_faults = Baseline(None);
+        self.sample_cores();
+        self.sample_clock();
+        self.sample_hard_faults();
+        self.network.prime();
         let _ = self.disks.sample();
+    }
+
+    fn sample_cores(&mut self) -> CpuLoad {
+        self.cores
+            .advance(winapi::per_core_times, |b, n, sec| {
+                CpuLoad::between(b, n, sec)
+            })
+            .unwrap_or(CpuLoad::UNKNOWN)
+    }
+
+    fn sample_clock(&mut self) -> f64 {
+        self.clock
+            .advance(winapi::clock_ticks, |b, n, _| clock_pct(b, n))
+            .map_or(f64::NAN, |pct| pct / 100.0 * self.base_clock_mhz)
+    }
+
+    fn sample_hard_faults(&mut self) -> f64 {
+        self.hard_faults
+            .advance(winapi::hard_fault_count, |b, n, sec| {
+                f64::from(n.wrapping_sub(*b)) / sec
+            })
+            .unwrap_or(f64::NAN)
     }
 
     pub fn sample(&mut self) -> MetricMap {
         let now = mono_now();
         let ts = unix_now();
-        let dt = (now - self.prev_t).max(1e-3);
-        self.prev_t = now;
 
-        // 1. Per-core CPU, busiest core, DPC %, ISR %, busiest DPC+ISR core %
-        let (cpu_pct, core_max_pct, dpc_pct, isr_pct, dpc_max_core_pct) = self.sample_cpu_dpc();
-
-        // 2. RAM & Commit charge
-        let (ram_pct, commit_pct) = winapi::memory_and_commit_pct();
-
-        // 3. Physical disk traffic and response time, system-wide hard page faults
-        let hard_faults = winapi::hard_fault_count();
-        let hard_faults_ps = match (self.prev_hard_faults, hard_faults) {
-            (Some(p), Some(c)) => f64::from(c.wrapping_sub(p)) / dt,
-            _ => 0.0,
-        };
-        self.prev_hard_faults = hard_faults;
+        let cpu = self.sample_cores();
+        let cpu_mhz = self.sample_clock();
+        let memory = winapi::memory_status();
+        let hard_faults_ps = self.sample_hard_faults();
         let disk = self.disks.sample().unwrap_or(DiskRates {
             read_bps: f64::NAN,
             write_bps: f64::NAN,
             latency_ms: f64::NAN,
         });
+        let (net_sent_bps, net_recv_bps) = self.network.sample();
 
-        // 4. Network Sent/Recv B/s
-        let cur_net = winapi::network_octets();
-        let (net_sent_bps, net_recv_bps) = match (self.prev_net, cur_net) {
-            (Some((ps, pr)), Some((cs, cr))) if cs >= ps && cr >= pr => {
-                ((cs - ps) as f64 / dt, (cr - pr) as f64 / dt)
-            }
-            _ => (0.0, 0.0),
-        };
-        self.prev_net = cur_net;
-
-        // 5. System drive free space (cached 60 s)
         if now - self.disk_free_at >= DISK_FREE_TTL_SEC || !self.disk_free_gb.is_finite() {
             self.disk_free_gb = winapi::system_drive_free_gb();
             self.disk_free_at = now;
         }
 
-        // 6. Power, battery & CPU clock telemetry
         let on_ac = winapi::on_ac_power();
         let pwr = winapi::power_telemetry();
         let user_active = if winapi::user_idle_seconds() < self.user_idle_after_sec {
@@ -201,117 +214,50 @@ impl SystemSampler {
         } else {
             0.0
         };
+        let gpu = self.gpu.sample(mono_now());
 
-        // 7. GPU
-        let gpu = self.gpu.sample(now);
-
-        let mut map = MetricMap::new();
-        map.insert("ts".to_string(), ts);
-        map.insert("cpu_pct".to_string(), cpu_pct);
-        map.insert("core_max_pct".to_string(), core_max_pct);
-        map.insert("dpc_pct".to_string(), dpc_pct);
-        map.insert("isr_pct".to_string(), isr_pct);
-        map.insert("dpc_max_core_pct".to_string(), dpc_max_core_pct);
-        map.insert("ram_pct".to_string(), ram_pct);
-        map.insert("commit_pct".to_string(), commit_pct);
-        map.insert("disk_read_bps".to_string(), disk.read_bps);
-        map.insert("disk_write_bps".to_string(), disk.write_bps);
-        map.insert("disk_latency_ms".to_string(), disk.latency_ms);
-        map.insert("net_sent_bps".to_string(), net_sent_bps);
-        map.insert("net_recv_bps".to_string(), net_recv_bps);
-        map.insert("hard_faults_ps".to_string(), hard_faults_ps);
-        map.insert("disk_free_gb".to_string(), self.disk_free_gb);
-        map.insert("on_ac".to_string(), on_ac);
+        let mut map: MetricMap = [
+            ("ts", ts),
+            ("cpu_pct", cpu.total),
+            ("core_max_pct", cpu.busiest_core),
+            ("dpc_pct", cpu.dpc),
+            ("isr_pct", cpu.isr),
+            ("dpc_max_core_pct", cpu.dpc_busiest_core),
+            ("ram_pct", memory.ram_pct),
+            ("commit_pct", memory.commit_pct),
+            ("disk_read_bps", disk.read_bps),
+            ("disk_write_bps", disk.write_bps),
+            ("disk_latency_ms", disk.latency_ms),
+            ("net_sent_bps", net_sent_bps),
+            ("net_recv_bps", net_recv_bps),
+            ("hard_faults_ps", hard_faults_ps),
+            ("disk_free_gb", self.disk_free_gb),
+            ("on_ac", on_ac),
+            ("user_active", user_active),
+            ("gpu_awake", gpu.gpu_awake),
+            ("gpu_util_pct", gpu.gpu_util_pct),
+            ("gpu_power_w", gpu.gpu_power_w),
+            ("gpu_temp_c", gpu.gpu_temp_c),
+            ("gpu_vram_pct", gpu.gpu_vram_pct),
+            ("gpu_clock_mhz", gpu.gpu_clock_mhz),
+            ("gpu_throttle", gpu.gpu_throttle as f64),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
         if pwr.battery_pct.is_finite() {
             map.insert("battery_pct".to_string(), pwr.battery_pct);
         }
         if pwr.battery_rate_w.is_finite() {
             map.insert("battery_rate_w".to_string(), pwr.battery_rate_w);
         }
-        if pwr.cpu_mhz.is_finite() {
-            map.insert("cpu_mhz".to_string(), pwr.cpu_mhz);
+        if cpu_mhz.is_finite() {
+            map.insert("cpu_mhz".to_string(), cpu_mhz);
+        }
+        if pwr.cpu_max_mhz.is_finite() {
             map.insert("cpu_max_mhz".to_string(), pwr.cpu_max_mhz);
             map.insert("cpu_mhz_limit".to_string(), pwr.cpu_mhz_limit);
         }
-        map.insert("user_active".to_string(), user_active);
-        map.insert("gpu_awake".to_string(), gpu.gpu_awake);
-        map.insert("gpu_util_pct".to_string(), gpu.gpu_util_pct);
-        map.insert("gpu_power_w".to_string(), gpu.gpu_power_w);
-        map.insert("gpu_temp_c".to_string(), gpu.gpu_temp_c);
-        map.insert("gpu_vram_pct".to_string(), gpu.gpu_vram_pct);
-        map.insert("gpu_clock_mhz".to_string(), gpu.gpu_clock_mhz);
-        map.insert("gpu_throttle".to_string(), gpu.gpu_throttle as f64);
         map
-    }
-
-    fn sample_cpu_dpc(&mut self) -> (f64, f64, f64, f64, f64) {
-        let Some(cur) = winapi::per_core_times() else {
-            return (0.0, 0.0, f64::NAN, f64::NAN, f64::NAN);
-        };
-
-        // CPU % and Core Max %
-        let mut cpu_pct = 0.0;
-        let mut core_max_pct = 0.0;
-        if let Some(ref prev) = self.prev_cpu_cores {
-            if prev.len() == cur.len() && !cur.is_empty() {
-                let mut sum_busy = 0.0;
-                let mut sum_tot = 0.0;
-                let mut max_core = 0.0f64;
-                for (p, c) in prev.iter().zip(cur.iter()) {
-                    let d_idle = (c.idle - p.idle).max(0) as f64;
-                    let d_tot = ((c.kernel - p.kernel) + (c.user - p.user)).max(0) as f64;
-                    if d_tot > 0.0 {
-                        let busy = (d_tot - d_idle).clamp(0.0, d_tot);
-                        let pct = (busy / d_tot) * 100.0;
-                        max_core = max_core.max(pct);
-                        sum_busy += busy;
-                        sum_tot += d_tot;
-                    }
-                }
-                if sum_tot > 0.0 {
-                    cpu_pct = (sum_busy / sum_tot * 100.0).clamp(0.0, 100.0);
-                    core_max_pct = max_core.clamp(0.0, 100.0);
-                }
-            }
-        }
-        self.prev_cpu_cores = Some(cur.clone());
-
-        // DPC % and ISR % (requires >= 0.5 s window per core)
-        let mut dpc_pct = f64::NAN;
-        let mut isr_pct = f64::NAN;
-        let mut dpc_max_core_pct = f64::NAN;
-        if let Some(ref prev_dpc) = self.prev_dpc_cores {
-            if prev_dpc.len() == cur.len() && !cur.is_empty() {
-                let mut tot_wall = 0i64;
-                let mut tot_dpc = 0i64;
-                let mut tot_isr = 0i64;
-                let mut max_core_dpc_isr = 0.0f64;
-                for (p, c) in prev_dpc.iter().zip(cur.iter()) {
-                    let wall = (c.kernel - p.kernel) + (c.user - p.user);
-                    let dpc = (c.dpc - p.dpc).max(0);
-                    let isr = (c.interrupt - p.interrupt).max(0);
-                    tot_wall += wall;
-                    tot_dpc += dpc;
-                    tot_isr += isr;
-                    if wall > 0 {
-                        let core_pct = ((dpc + isr) as f64 / wall as f64) * 100.0;
-                        max_core_dpc_isr = max_core_dpc_isr.max(core_pct);
-                    }
-                }
-                let min_ticks = (0.5e7 * (cur.len() as f64)) as i64;
-                if tot_wall >= min_ticks {
-                    dpc_pct = (tot_dpc as f64 / tot_wall as f64) * 100.0;
-                    isr_pct = (tot_isr as f64 / tot_wall as f64) * 100.0;
-                    dpc_max_core_pct = max_core_dpc_isr;
-                    self.prev_dpc_cores = Some(cur);
-                }
-            } else {
-                self.prev_dpc_cores = Some(cur);
-            }
-        } else {
-            self.prev_dpc_cores = Some(cur);
-        }
-
-        (cpu_pct, core_max_pct, dpc_pct, isr_pct, dpc_max_core_pct)
     }
 }

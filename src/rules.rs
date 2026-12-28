@@ -2,7 +2,7 @@
 //! `GpuThermal`, `GpuAwakeOnBattery`, `LowDiskSpace`, `UploadBurst`, `BackgroundCpu`, `Leaks`,
 //! `SystemCrash`) with episode recurrence coalescing and OLS leak trend fitting, and
 //! `RuleEngine`, which runs them. `UiFreeze` lives in [`crate::freezes`], `PortExhaustion` in
-//! [`crate::ports`].
+//! [`crate::ports`] and `DeviceErrors` in [`crate::devlog`].
 
 pub use crate::freezes::UiFreeze;
 
@@ -11,7 +11,8 @@ use crate::crashlog::{
     bugcheck_category, bugcheck_full_name, raptor_lake_microcode_outdated, Crash, LogEvent,
     PreCrashContext, RAPTOR_LAKE_STABILITY_MICROCODE,
 };
-use crate::detector::AnomalyModel;
+use crate::detector::{pct_str, AnomalyModel};
+use crate::devlog::{DeviceError, DeviceErrors};
 use crate::events::{fmt_duration, Event, EventSink};
 use crate::features::{
     fmt_bytes, get_metric, get_metric_or, map_to_feature_array, nanmedian, MetricMap, NUM_FEATURES,
@@ -22,7 +23,7 @@ use crate::responsiveness::Freeze;
 use crate::storage::EventRecord;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Interface provided by the monitor (or test/replay harness) to detectors.
 pub trait MonitorContext {
@@ -75,6 +76,42 @@ fn fmt_top_procs(act: &Value) -> String {
     } else {
         format!("; {}", parts.join(", "))
     }
+}
+
+fn gpu_clients(act: &Value) -> Vec<Value> {
+    act["gpu_clients"].as_array().cloned().unwrap_or_default()
+}
+
+/// Name and load of an entry in `gpu_clients`. Only the name if the load is not known.
+fn gpu_client(v: &Value) -> Option<(&str, Option<f64>)> {
+    match v.as_str() {
+        Some(name) => Some((name, None)),
+        None => Some((v["name"].as_str()?, v["sm_util_pct"].as_f64())),
+    }
+}
+
+/// The programs using the GPU, for a title. A desktop has dozens of them, so only the busy ones
+/// if there are any, and never more than a few.
+fn fmt_gpu_clients(clients: &[Value]) -> String {
+    const SHOWN: usize = 4;
+    let busy = |load: Option<f64>| load.is_some_and(|l| l >= 1.0);
+    let mut clients: Vec<_> = clients.iter().filter_map(gpu_client).collect();
+    if clients.iter().any(|&(_, load)| busy(load)) {
+        clients.retain(|&(_, load)| busy(load));
+    }
+    let names: Vec<String> = clients
+        .iter()
+        .take(SHOWN)
+        .map(|(name, load)| match load {
+            Some(load) if *load >= 1.0 => format!("{} ({:.0}%)", name, load),
+            _ => name.to_string(),
+        })
+        .collect();
+    let more = match clients.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" +{} more", n),
+    };
+    format!("{}{}", names.join(", "), more)
 }
 
 // ── 1. AnomalyEpisodes (ML kNN detector over 10 s windows) ────────────────
@@ -288,11 +325,13 @@ impl AnomalyEpisodes {
                 .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
                 .collect::<Vec<_>>()
                 .join("; ")
-        } else {
+        } else if rarity > 0.0 {
             format!(
-                "unusual metric combination (rarer than {:.2}% of history)",
-                (1.0 - rarity) * 100.0
+                "unusual metric combination (rarer than {} of history)",
+                pct_str(1.0 - rarity)
             )
+        } else {
+            "a combination of readings never seen before".to_string()
         };
         let title = format!(
             "Unusual activity ({}): {}{}",
@@ -408,166 +447,181 @@ impl SustainedState {
 
 // ── 2. MemoryPressure ─────────────────────────────────────────────────────
 
+/// The worst moment of an episode. The programs that caused it may be gone once it is over.
+#[derive(Default, Clone)]
+struct MemoryPeak {
+    ram_pct: f64,
+    commit_pct: f64,
+    /// The highest rate of the episode, not of that moment.
+    hard_faults_ps: f64,
+    activity: Value,
+}
+
 #[derive(Default)]
 pub struct MemoryPressure {
+    /// `state.peak` is the higher one of both shares in `peak`.
     state: SustainedState,
-    peak_hard_faults_ps: f64,
-    last_closed_peak_hf: f64,
+    peak: MemoryPeak,
+    last_closed: MemoryPeak,
 }
 
 impl MemoryPressure {
+    /// From this commit charge on, programs are about to be refused memory and to crash. Say so
+    /// while there is time to close something.
+    const URGENT_COMMIT_PCT: f64 = 97.0;
+    const URGENT_SUSTAIN_SEC: f64 = 10.0;
+
     pub fn reset(&mut self) {
         self.state.reset();
     }
 
     pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        let peak = std::mem::take(&mut self.peak);
         if self.state.open_ev.is_some() {
-            self.last_closed_peak_hf = self.peak_hard_faults_ps;
+            self.last_closed = peak;
         }
         self.state.close_open(ctx, ts);
-        self.peak_hard_faults_ps = 0.0;
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
         let ram = get_metric_or(s, "ram_pct", 0.0);
         let commit = get_metric_or(s, "commit_pct", 0.0);
-        let hf = get_metric_or(s, "hard_faults_ps", 0.0);
         let ram_hi = ctx.cfg().ram_high_pct;
         let com_hi = ctx.cfg().commit_high_pct;
-        let sustain = ctx.cfg().memory_sustain_sec;
+        let mut sustain = ctx.cfg().memory_sustain_sec;
+        if commit >= Self::URGENT_COMMIT_PCT {
+            sustain = sustain.min(Self::URGENT_SUSTAIN_SEC);
+        }
 
-        let active = ram >= ram_hi || commit >= com_hi;
-        let clear = ram < ram_hi - 4.0 && commit < com_hi - 4.0;
-        let val = ram.max(commit);
-
-        if active {
+        if ram >= ram_hi || commit >= com_hi {
             let since = *self.state.since.get_or_insert(now);
-            self.state.peak = self.state.peak.max(val);
-            self.peak_hard_faults_ps = self.peak_hard_faults_ps.max(hf);
+            let faults = get_metric_or(s, "hard_faults_ps", 0.0);
+            if ram.max(commit) > self.state.peak {
+                let peak = MemoryPeak {
+                    ram_pct: ram,
+                    commit_pct: commit,
+                    hard_faults_ps: faults,
+                    activity: ctx.activity(since),
+                };
+                self.raise_peak(ram.max(commit), peak);
+            }
+            self.peak.hard_faults_ps = self.peak.hard_faults_ps.max(faults);
 
-            if self.state.open_ev.is_none() && now - since >= sustain {
-                if self.state.will_reopen(since) {
-                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
-                    self.peak_hard_faults_ps =
-                        self.peak_hard_faults_ps.max(self.last_closed_peak_hf);
-                }
-                let eff_start = self.state.effective_start(since);
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
-                self.state.open_or_reopen(
-                    ctx,
-                    "memory_pressure",
-                    &sev,
-                    &title,
-                    since,
-                    now,
-                    details,
-                );
-            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(com_hi, now - start);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
-                        es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
+                        es.update(ev, now, Some(&title), Some(sev), Some(details), true)
                     });
                 }
+            } else if now - since >= sustain {
+                if self.state.will_reopen(since) {
+                    let earlier = std::mem::take(&mut self.last_closed);
+                    self.raise_peak(self.state.last_closed_peak, earlier);
+                }
+                let start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(com_hi, now - start);
+                self.state
+                    .open_or_reopen(ctx, "memory_pressure", sev, &title, since, now, details);
             }
-        } else if clear {
-            if let Some(ref ev) = self.state.open_ev {
-                let since = ev.ts_start;
-                let (sev, title, details) = self.describe(ctx, s, since, now);
-                self.last_closed_peak_hf = self.peak_hard_faults_ps;
-                self.state.close_episode(ctx, now, &title, &sev, details);
-                self.peak_hard_faults_ps = 0.0;
-            } else {
-                self.state.since = None;
-                self.state.peak = 0.0;
-                self.peak_hard_faults_ps = 0.0;
+        } else if ram < ram_hi - 4.0 && commit < com_hi - 4.0 {
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(com_hi, now - start);
+                self.state.close_episode(ctx, now, &title, sev, details);
+                self.last_closed = std::mem::take(&mut self.peak);
             }
+            self.state.since = None;
+            self.state.peak = 0.0;
+            self.peak = MemoryPeak::default();
         }
     }
 
-    fn describe(
-        &self,
-        ctx: &impl MonitorContext,
-        s: &MetricMap,
-        ts_start: f64,
-        ts_end: f64,
-    ) -> (String, String, Value) {
-        let act = ctx.activity(ts_start);
-        let top = act
-            .get("top_memory")
-            .and_then(|v| v.as_array())
+    fn raise_peak(&mut self, value: f64, p: MemoryPeak) {
+        let faults = self.peak.hard_faults_ps.max(p.hard_faults_ps);
+        if value > self.state.peak {
+            self.state.peak = value;
+            self.peak = p;
+        }
+        self.peak.hard_faults_ps = faults;
+    }
+
+    fn describe(&self, commit_high_pct: f64, duration: f64) -> (&'static str, String, Value) {
+        let p = &self.peak;
+        let top = p.activity["top_memory"]
+            .as_array()
             .cloned()
             .unwrap_or_default();
-        let hogs_str = top
+        let hogs: Vec<String> = top
             .iter()
             .take(3)
             .map(|p| {
-                let n = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let mb = p.get("private_mb").and_then(|v| v.as_i64()).unwrap_or(0);
-                format!("{} ({} MB)", n, mb)
+                let name = p["name"].as_str().unwrap_or("?");
+                format!("{} ({} MB)", name, p["private_mb"].as_i64().unwrap_or(0))
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        let hogs = if hogs.is_empty() {
+            String::new()
+        } else {
+            format!("; largest: {}", hogs.join(", "))
+        };
 
-        let ram = get_metric_or(s, "ram_pct", 0.0);
-        let commit = get_metric_or(s, "commit_pct", 0.0);
-        let sev = if ram >= 97.0 || commit >= 96.0 || self.state.peak >= 97.0 {
+        let sev = if p.ram_pct >= 97.0 || p.commit_pct >= 96.0 {
             "critical"
         } else {
             "warning"
         };
-        let commit_bound = commit >= ctx.cfg().commit_high_pct && ram < 80.0;
-        let swap_tag = if commit_bound {
-            if self.peak_hard_faults_ps >= 50.0 {
+        let faults = p.hard_faults_ps;
+        let note = if p.commit_pct >= commit_high_pct && p.ram_pct < 80.0 {
+            if faults >= 50.0 {
                 format!(
                     " [commit limit near exhaustion; {:.0} hard faults/s]",
-                    self.peak_hard_faults_ps
+                    faults
                 )
             } else {
                 " [commit limit near exhaustion]".to_string()
             }
-        } else if self.peak_hard_faults_ps >= 50.0 {
-            format!(
-                " [swap thrashing: {:.0} hard faults/s]",
-                self.peak_hard_faults_ps
-            )
+        } else if faults >= 50.0 {
+            format!(" [swap thrashing: {:.0} hard faults/s]", faults)
         } else {
             String::new()
-        };
-        let hogs_suffix = if hogs_str.is_empty() {
-            String::new()
-        } else {
-            format!("; largest: {}", hogs_str)
         };
         let title = format!(
-            "Memory pressure ({}): RAM {:.0}%, commit {:.0}% (peak {:.0}%){}{}",
-            fmt_duration(ts_end - ts_start),
-            ram,
-            commit,
-            self.state.peak,
-            swap_tag,
-            hogs_suffix
+            "Memory pressure ({}): RAM {:.0}%, commit {:.0}% at the peak{}{}",
+            fmt_duration(duration),
+            p.ram_pct,
+            p.commit_pct,
+            note,
+            hogs
         );
         let details = json!({
-            "ram_pct": (ram * 10.0).round() / 10.0,
-            "commit_pct": (commit * 10.0).round() / 10.0,
-            "peak_pct": (self.state.peak * 10.0).round() / 10.0,
-            "peak_hard_faults_ps": (self.peak_hard_faults_ps * 10.0).round() / 10.0,
+            "ram_pct": round1(p.ram_pct),
+            "commit_pct": round1(p.commit_pct),
+            "peak_pct": round1(self.state.peak),
+            "peak_hard_faults_ps": round1(faults),
+            "ram_gb": p.activity["memory"]["ram_gb"],
+            "page_file_gb": p.activity["memory"]["page_file_gb"],
             "top_memory": top,
         });
-        (sev.to_string(), title, details)
+        (sev, title, details)
     }
 }
 
 // ── 3. GpuThermal ─────────────────────────────────────────────────────────
 
+/// Readings at the highest temperature of an episode. 0 if unknown.
+#[derive(Default, Clone)]
+struct GpuPeak {
+    power_w: f64,
+    clock_mhz: f64,
+    clients: Vec<Value>,
+}
+
 #[derive(Default)]
 pub struct GpuThermal {
+    /// `state.peak` is the highest temperature.
     state: SustainedState,
-    peak_power_w: f64,
-    peak_clock_mhz: f64,
-    last_closed_peak_power_w: f64,
-    last_closed_peak_clock_mhz: f64,
+    peak: GpuPeak,
+    last_closed: GpuPeak,
 }
 
 impl GpuThermal {
@@ -576,13 +630,11 @@ impl GpuThermal {
     }
 
     pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        let peak = std::mem::take(&mut self.peak);
         if self.state.open_ev.is_some() {
-            self.last_closed_peak_power_w = self.peak_power_w;
-            self.last_closed_peak_clock_mhz = self.peak_clock_mhz;
+            self.last_closed = peak;
         }
         self.state.close_open(ctx, ts);
-        self.peak_power_w = 0.0;
-        self.peak_clock_mhz = 0.0;
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
@@ -594,124 +646,102 @@ impl GpuThermal {
         let min_thr_c = ctx.cfg().gpu_throttle_min_temp_c;
         let thermal_throttle = awake && t.is_finite() && t >= min_thr_c && (throttle & 0x60) != 0;
         let warn_c = ctx.cfg().gpu_temp_warn_c;
+        let crit_c = ctx.cfg().gpu_temp_crit_c;
         let sustain = ctx.cfg().gpu_temp_sustain_sec;
         let active = thermal_throttle || (t.is_finite() && t >= warn_c);
         let clear = (!t.is_finite() || t < warn_c - 3.0) && !thermal_throttle;
 
         if active {
             let since = *self.state.since.get_or_insert(now);
-            if t.is_finite() && t >= self.state.peak {
+            if t >= self.state.peak {
                 self.state.peak = t;
-                let pwr = get_metric(s, "gpu_power_w");
-                if pwr.is_finite() {
-                    self.peak_power_w = pwr;
-                }
-                let clk = get_metric(s, "gpu_clock_mhz");
-                if clk.is_finite() {
-                    self.peak_clock_mhz = clk;
-                }
+                self.peak = GpuPeak {
+                    power_w: get_metric_or(s, "gpu_power_w", self.peak.power_w),
+                    clock_mhz: get_metric_or(s, "gpu_clock_mhz", self.peak.clock_mhz),
+                    clients: gpu_clients(&ctx.activity(since)),
+                };
             }
-            if self.state.open_ev.is_none() && now - since >= sustain {
-                if self.state.will_reopen(since) && self.state.last_closed_peak >= self.state.peak {
-                    self.state.peak = self.state.last_closed_peak;
-                    if self.last_closed_peak_power_w > 0.0 {
-                        self.peak_power_w = self.last_closed_peak_power_w;
-                    }
-                    if self.last_closed_peak_clock_mhz > 0.0 {
-                        self.peak_clock_mhz = self.last_closed_peak_clock_mhz;
-                    }
-                }
-                let eff_start = self.state.effective_start(since);
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
-                self.state
-                    .open_or_reopen(ctx, "gpu_thermal", &sev, &title, since, now, details);
-            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(crit_c, now - start);
                 if let Some(ref mut ev) = self.state.open_ev {
                     ctx.with_events(|es| {
-                        es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
+                        es.update(ev, now, Some(&title), Some(sev), Some(details), true)
                     });
                 }
+            } else if now - since >= sustain {
+                if self.state.will_reopen(since) && self.state.last_closed_peak >= self.state.peak {
+                    self.state.peak = self.state.last_closed_peak;
+                    self.peak = std::mem::take(&mut self.last_closed);
+                }
+                let start = self.state.effective_start(since);
+                let (sev, title, details) = self.describe(crit_c, now - start);
+                self.state
+                    .open_or_reopen(ctx, "gpu_thermal", sev, &title, since, now, details);
             }
         } else if clear {
-            if let Some(ref ev) = self.state.open_ev {
-                let since = ev.ts_start;
-                let (sev, title, details) = self.describe(ctx, s, since, now);
-                self.last_closed_peak_power_w = self.peak_power_w;
-                self.last_closed_peak_clock_mhz = self.peak_clock_mhz;
-                self.state.close_episode(ctx, now, &title, &sev, details);
-                self.peak_power_w = 0.0;
-                self.peak_clock_mhz = 0.0;
-            } else {
-                self.state.since = None;
-                self.state.peak = 0.0;
-                self.peak_power_w = 0.0;
-                self.peak_clock_mhz = 0.0;
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (sev, title, details) = self.describe(crit_c, now - start);
+                self.state.close_episode(ctx, now, &title, sev, details);
+                self.last_closed = std::mem::take(&mut self.peak);
             }
+            self.state.since = None;
+            self.state.peak = 0.0;
+            self.peak = GpuPeak::default();
         }
     }
 
-    fn describe(
-        &self,
-        ctx: &impl MonitorContext,
-        s: &MetricMap,
-        ts_start: f64,
-        ts_end: f64,
-    ) -> (String, String, Value) {
-        let act = ctx.activity(ts_start);
-        let crit_c = ctx.cfg().gpu_temp_crit_c;
+    fn describe(&self, crit_c: f64, duration: f64) -> (&'static str, String, Value) {
+        let p = &self.peak;
         let sev = if self.state.peak >= crit_c {
             "critical"
         } else {
             "warning"
         };
-        let clients: Vec<String> = act
-            .get("gpu_clients")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let who = if clients.is_empty() {
+        let who = if p.clients.is_empty() {
             String::new()
         } else {
-            format!("; GPU clients: {}", clients.join(", "))
-        };
-        let pwr = if self.peak_power_w > 0.0 {
-            self.peak_power_w
-        } else {
-            get_metric_or(s, "gpu_power_w", 0.0)
-        };
-        let clk = if self.peak_clock_mhz > 0.0 {
-            self.peak_clock_mhz
-        } else {
-            get_metric_or(s, "gpu_clock_mhz", 0.0)
+            format!("; GPU used by {}", fmt_gpu_clients(&p.clients))
         };
         let title = format!(
             "GPU hot ({}): peak {:.0}°C @ {:.0} W, {:.0} MHz{}",
-            fmt_duration(ts_end - ts_start),
+            fmt_duration(duration),
             self.state.peak,
-            pwr,
-            clk,
+            p.power_w,
+            p.clock_mhz,
             who
         );
         let details = json!({
             "peak_temp_c": self.state.peak,
-            "gpu_power_w": pwr,
-            "gpu_clock_mhz": clk,
-            "gpu_clients": clients,
+            "gpu_power_w": p.power_w,
+            "gpu_clock_mhz": p.clock_mhz,
+            "gpu_clients": p.clients,
         });
-        (sev.to_string(), title, details)
+        (sev, title, details)
     }
 }
 
 // ── 4. GpuAwakeOnBattery ──────────────────────────────────────────────────
 
+/// What was measured while the GPU was awake. Once it sleeps, it uses no power and has no
+/// clients anymore.
+#[derive(Default, Clone)]
+struct IdleDrain {
+    watt_sum: f64,
+    samples: u32,
+    clients: Vec<Value>,
+}
+
+impl IdleDrain {
+    fn watts(&self) -> f64 {
+        self.watt_sum / f64::from(self.samples.max(1))
+    }
+}
+
 #[derive(Default)]
 pub struct GpuAwakeOnBattery {
     state: SustainedState,
+    drain: IdleDrain,
+    last_closed: IdleDrain,
 }
 
 impl GpuAwakeOnBattery {
@@ -720,6 +750,10 @@ impl GpuAwakeOnBattery {
     }
 
     pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
+        let drain = std::mem::take(&mut self.drain);
+        if self.state.open_ev.is_some() {
+            self.last_closed = drain;
+        }
         self.state.close_open(ctx, ts);
     }
 
@@ -727,7 +761,7 @@ impl GpuAwakeOnBattery {
         let on_ac = get_metric_or(s, "on_ac", 1.0) >= 0.5;
         let gpu_awake = get_metric_or(s, "gpu_awake", 0.0) >= 0.5;
         let gpu_util = get_metric_or(s, "gpu_util_pct", 0.0);
-        let gpu_pwr = get_metric_or(s, "gpu_power_w", 0.0);
+        let watts = get_metric(s, "gpu_power_w");
         let sustain = ctx.cfg().gpu_battery_wake_sustain_sec;
 
         let active = !on_ac && gpu_awake && gpu_util < 5.0;
@@ -735,76 +769,69 @@ impl GpuAwakeOnBattery {
 
         if active {
             let since = *self.state.since.get_or_insert(now);
-            self.state.peak = self.state.peak.max(gpu_pwr);
-            if self.state.open_ev.is_none() && now - since >= sustain {
-                if self.state.will_reopen(since) {
-                    self.state.peak = self.state.peak.max(self.state.last_closed_peak);
+            if watts.is_finite() {
+                self.drain.watt_sum += watts;
+                self.drain.samples += 1;
+            }
+            let clients = gpu_clients(&ctx.activity(since));
+            if !clients.is_empty() {
+                self.drain.clients = clients;
+            }
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (title, details) = self.describe(now - start);
+                if let Some(ref mut ev) = self.state.open_ev {
+                    ctx.with_events(|es| {
+                        es.update(ev, now, Some(&title), None, Some(details), true)
+                    });
                 }
-                let eff_start = self.state.effective_start(since);
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
+            } else if now - since >= sustain {
+                if self.state.will_reopen(since) {
+                    let earlier = std::mem::take(&mut self.last_closed);
+                    self.drain.watt_sum += earlier.watt_sum;
+                    self.drain.samples += earlier.samples;
+                }
+                let start = self.state.effective_start(since);
+                let (title, details) = self.describe(now - start);
                 self.state.open_or_reopen(
                     ctx,
                     "gpu_battery_drain",
-                    &sev,
+                    "warning",
                     &title,
                     since,
                     now,
                     details,
                 );
-            } else if let Some(eff_start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
-                let (sev, title, details) = self.describe(ctx, s, eff_start, now);
-                if let Some(ref mut ev) = self.state.open_ev {
-                    ctx.with_events(|es| {
-                        es.update(ev, now, Some(&title), Some(&sev), Some(details), true)
-                    });
-                }
             }
         } else if clear {
-            if let Some(ref ev) = self.state.open_ev {
-                let since = ev.ts_start;
-                let (sev, title, details) = self.describe(ctx, s, since, now);
-                self.state.close_episode(ctx, now, &title, &sev, details);
-            } else {
-                self.state.since = None;
-                self.state.peak = 0.0;
+            if let Some(start) = self.state.open_ev.as_ref().map(|e| e.ts_start) {
+                let (title, details) = self.describe(now - start);
+                self.state
+                    .close_episode(ctx, now, &title, "warning", details);
+                self.last_closed = std::mem::take(&mut self.drain);
             }
+            self.state.since = None;
+            self.drain = IdleDrain::default();
         }
     }
 
-    fn describe(
-        &self,
-        ctx: &impl MonitorContext,
-        s: &MetricMap,
-        ts_start: f64,
-        ts_end: f64,
-    ) -> (String, String, Value) {
-        let act = ctx.activity(ts_start);
-        let clients: Vec<String> = act
-            .get("gpu_clients")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let holder = if clients.is_empty() {
-            "unknown process".to_string()
+    fn describe(&self, duration: f64) -> (String, Value) {
+        let clients = &self.drain.clients;
+        let users = if clients.is_empty() {
+            "an unknown program".to_string()
         } else {
-            clients.join(", ")
+            fmt_gpu_clients(clients)
         };
-        let pwr = get_metric_or(s, "gpu_power_w", self.state.peak);
         let title = format!(
-            "Discrete GPU kept awake on battery ({}, ~{:.0} W idle drain), held by {}",
-            fmt_duration(ts_end - ts_start),
-            pwr,
-            holder
+            "Discrete GPU kept awake on battery ({}, ~{:.0} W idle drain), in use by {}",
+            fmt_duration(duration),
+            self.drain.watts(),
+            users
         );
         let details = json!({
-            "gpu_power_w": pwr,
+            "gpu_power_w": round1(self.drain.watts()),
             "gpu_clients": clients,
         });
-        ("warning".to_string(), title, details)
+        (title, details)
     }
 }
 
@@ -879,6 +906,8 @@ pub struct UploadBurst {
 }
 
 impl UploadBurst {
+    const MAX_GAP_SEC: f64 = 300.0;
+
     pub fn reset(&mut self) {
         self.state.reset();
         self.last_ts = None;
@@ -894,15 +923,19 @@ impl UploadBurst {
     }
 
     pub fn on_sample(&mut self, ctx: &mut impl MonitorContext, s: &MetricMap, now: f64) {
+        let rate = get_metric(s, "net_sent_bps");
+        if rate.is_nan() {
+            return;
+        }
+        // Rates are averages since the last known one, also if that was a while ago.
         let dt = self
             .last_ts
-            .map(|lt| (now - lt).clamp(0.0, 10.0))
+            .map(|lt| (now - lt).clamp(0.0, Self::MAX_GAP_SEC))
             .unwrap_or(1.0);
         self.last_ts = Some(now);
 
         let floor = ctx.cfg().net_upload_floor_mbps * 1_048_576.0;
         let sustain = ctx.cfg().net_upload_sustain_sec;
-        let rate = get_metric_or(s, "net_sent_bps", 0.0);
 
         // Count dips below the floor too, as long as they do not end the burst.
         if rate >= floor || (self.state.since.is_some() && rate >= floor * 0.25) {
@@ -968,202 +1001,231 @@ impl UploadBurst {
 
 // ── 7. BackgroundCpu ──────────────────────────────────────────────────────
 
-pub struct BackgroundCpu {
-    hist: HashMap<ProcKey, VecDeque<(f64, f64, bool)>>,
-    open_ev: HashMap<ProcKey, (Event, Vec<f64>)>,
-    cooldown: HashMap<ProcKey, f64>,
+/// CPU use of the processes with one label at one time.
+#[derive(Clone, Copy)]
+struct CpuUse {
+    ts: f64,
+    cores: f64,
+    /// In the foreground, or busy on the GPU: the user is waiting for it.
+    in_use: bool,
 }
 
-impl Default for BackgroundCpu {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Processes with the same label in one sweep.
+#[derive(Default)]
+struct ProcGroup {
+    /// The busiest process.
+    name: String,
+    pid: u32,
+    busiest_cores: f64,
+    processes: usize,
+    cores: f64,
+    in_use: bool,
+}
+
+/// Programs that keep the CPU busy without being used. All processes with the same label count
+/// together: a pool of workers can fill the CPU while each of them stays below the limit.
+#[derive(Default)]
+pub struct BackgroundCpu {
+    hist: BTreeMap<String, VecDeque<CpuUse>>,
+    open_ev: BTreeMap<String, (Event, Vec<f64>)>,
+    cooldown: HashMap<String, f64>,
 }
 
 impl BackgroundCpu {
     pub const COOLDOWN_SEC: f64 = 1800.0;
 
     pub fn new() -> Self {
-        Self {
-            hist: HashMap::new(),
-            open_ev: HashMap::new(),
-            cooldown: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn on_sweep(&mut self, ctx: &mut impl MonitorContext, stats: &[ProcStats], now: f64) {
         let win = ctx.cfg().background_cpu_sustain_sec;
         let thr = ctx.cfg().background_cpu_cores;
         let min_samples = (win / ctx.cfg().process_interval_sec * 0.7).max(3.0) as usize;
-
-        let act = ctx.activity(now - 30.0);
-        let mut active_names: HashSet<String> = HashSet::new();
-        if let Some(arr) = act.get("gpu_clients").and_then(|v| v.as_array()) {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    active_names.insert(s.to_ascii_lowercase());
-                }
-            }
-        }
-        for s in stats {
-            if s.foreground {
-                active_names.insert(s.name.to_ascii_lowercase());
-                active_names.insert(s.base_name.to_ascii_lowercase());
-            }
-        }
-
         self.cooldown.retain(|_, until| now < *until);
 
-        let mut seen = HashSet::with_capacity(stats.len());
-        for s in stats {
-            seen.insert(s.key);
-            if is_ignored(ctx.cfg(), &s.name) {
-                continue;
-            }
-            let h = self.hist.entry(s.key).or_default();
-            let fg_like = s.foreground
-                || active_names.contains(&s.name.to_ascii_lowercase())
-                || active_names.contains(&s.base_name.to_ascii_lowercase());
-            h.push_back((now, s.cpu_cores, fg_like));
-            while let Some(&(t0, _, _)) = h.front() {
-                if t0 < now - win {
-                    h.pop_front();
-                } else {
-                    break;
-                }
+        let groups = Self::group(ctx, stats, now);
+        for (label, g) in &groups {
+            let h = self.hist.entry(label.clone()).or_default();
+            h.push_back(CpuUse {
+                ts: now,
+                cores: g.cores,
+                in_use: g.in_use,
+            });
+            while h.front().is_some_and(|u| u.ts < now - win) {
+                h.pop_front();
             }
 
-            if self.open_ev.contains_key(&s.key) {
-                let h_snap = h.clone();
-                self.update_open(ctx, s, &h_snap, now, thr);
+            if self.open_ev.contains_key(label) {
+                let recent: Vec<CpuUse> = h.iter().rev().take(6).copied().collect();
+                self.update_open(ctx, label, g, &recent, now, thr);
                 continue;
             }
-            if h.len() < min_samples || h.front().unwrap().0 > now - win * 0.8 {
+            let start = h.front().map_or(now, |u| u.ts);
+            if h.len() < min_samples || start > now - win * 0.8 || self.cooldown.contains_key(label)
+            {
                 continue;
             }
-            if self.cooldown.contains_key(&s.key) {
+            let share = |n: usize| n as f64 / h.len() as f64;
+            let avg_cores = h.iter().map(|u| u.cores).sum::<f64>() / h.len() as f64;
+            let busy = share(h.iter().filter(|u| u.cores >= thr * 0.7).count());
+            if h.iter().any(|u| u.in_use) || avg_cores < thr || busy < 0.8 {
                 continue;
             }
 
-            let n_h = h.len() as f64;
-            let avg_cores: f64 = h.iter().map(|x| x.1).sum::<f64>() / n_h;
-            let fg_share: f64 = h.iter().filter(|x| x.2).count() as f64 / n_h;
-            let busy_share: f64 = h.iter().filter(|x| x.1 >= thr * 0.7).count() as f64 / n_h;
-
-            if fg_share == 0.0 && avg_cores >= thr && busy_share >= 0.8 {
-                let start = h.front().unwrap().0;
-                let title = format!(
-                    "{} using {:.1} CPU cores in the background for {}",
-                    s.name,
-                    avg_cores,
-                    fmt_duration(now - start)
-                );
-                let details = json!({
-                    "process": s.name,
-                    "pid": s.pid(),
-                    "avg_cores": (avg_cores * 100.0).round() / 100.0,
-                });
-                let mut ev = ctx.with_events(|es| {
-                    es.open("background_cpu", "warning", &title, start, details, true)
-                });
-                ctx.with_events(|es| es.update(&mut ev, now, None, None, None, false));
-                let cores_vec: Vec<f64> = h.iter().map(|x| x.1).collect();
-                self.open_ev.insert(s.key, (ev, cores_vec));
-            }
+            let title = format!(
+                "{} using {:.1} CPU cores in the background for {}{}",
+                g.name,
+                avg_cores,
+                fmt_duration(now - start),
+                of_processes(g.processes)
+            );
+            let details = json!({
+                "process": g.name,
+                "pid": g.pid,
+                "processes": g.processes,
+                "avg_cores": (avg_cores * 100.0).round() / 100.0,
+            });
+            let ev = ctx.with_events(|es| {
+                let mut ev = es.open("background_cpu", "warning", &title, start, details, true);
+                es.update(&mut ev, now, None, None, None, false);
+                ev
+            });
+            let cores = h.iter().map(|u| u.cores).collect();
+            self.open_ev.insert(label.clone(), (ev, cores));
         }
 
-        let dead_hist: Vec<ProcKey> = self
-            .hist
-            .keys()
-            .filter(|k| !seen.contains(*k))
-            .copied()
-            .collect();
-        for k in dead_hist {
-            self.hist.remove(&k);
-        }
-        let dead_open: Vec<ProcKey> = self
+        self.hist.retain(|label, _| groups.contains_key(label));
+        let ended: Vec<String> = self
             .open_ev
             .keys()
-            .filter(|k| !seen.contains(*k))
-            .copied()
+            .filter(|label| !groups.contains_key(*label))
+            .cloned()
             .collect();
-        for k in dead_open {
-            self.close_key(ctx, k, now, "process exited");
+        for label in ended {
+            self.close_label(ctx, &label, now, "process exited");
         }
     }
 
+    fn group(
+        ctx: &impl MonitorContext,
+        stats: &[ProcStats],
+        now: f64,
+    ) -> BTreeMap<String, ProcGroup> {
+        let mut in_use: HashSet<String> = HashSet::new();
+        for client in &gpu_clients(&ctx.activity(now - 30.0)) {
+            // Nearly every program with a window has something open on the GPU.
+            match gpu_client(client) {
+                Some((name, load)) if load.is_none_or(|l| l >= 1.0) => {
+                    in_use.insert(name.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        for s in stats.iter().filter(|s| s.foreground) {
+            in_use.insert(s.name.to_ascii_lowercase());
+            in_use.insert(s.base_name.to_ascii_lowercase());
+        }
+
+        let mut groups: BTreeMap<String, ProcGroup> = BTreeMap::new();
+        for s in stats.iter().filter(|s| !is_ignored(ctx.cfg(), &s.name)) {
+            let label = s.name.to_ascii_lowercase();
+            let used =
+                in_use.contains(&label) || in_use.contains(&s.base_name.to_ascii_lowercase());
+            let g = groups.entry(label).or_default();
+            g.processes += 1;
+            g.cores += s.cpu_cores;
+            g.in_use |= used;
+            if g.processes == 1 || s.cpu_cores > g.busiest_cores {
+                g.name = s.name.clone();
+                g.pid = s.pid();
+                g.busiest_cores = s.cpu_cores;
+            }
+        }
+        groups
+    }
+
+    /// `recent` are the latest readings, the newest first.
     fn update_open(
         &mut self,
         ctx: &mut impl MonitorContext,
-        s: &ProcStats,
-        h: &VecDeque<(f64, f64, bool)>,
+        label: &str,
+        g: &ProcGroup,
+        recent: &[CpuUse],
         now: f64,
         thr: f64,
     ) {
-        let recent_len = h.len().clamp(1, 6);
-        let recent_sum: f64 = h.iter().rev().take(6).map(|x| x.1).sum();
-        let recent_fg: usize = h.iter().rev().take(6).filter(|x| x.2).count();
-
-        if recent_sum / (recent_len as f64) < thr / 2.0 {
-            self.close_key(ctx, s.key, now, "CPU use dropped");
-        } else if (recent_fg as f64) / (recent_len as f64) > 0.5 {
-            self.close_key(ctx, s.key, now, "brought to the foreground");
-        } else if let Some((ref mut ev, ref mut cores)) = self.open_ev.get_mut(&s.key) {
-            cores.push(s.cpu_cores);
+        let n = recent.len().max(1) as f64;
+        let cores = recent.iter().map(|u| u.cores).sum::<f64>() / n;
+        let used = recent.iter().filter(|u| u.in_use).count() as f64 / n;
+        if cores < thr / 2.0 {
+            self.close_label(ctx, label, now, "CPU use dropped");
+        } else if used > 0.5 {
+            self.close_label(ctx, label, now, "brought to the foreground");
+        } else if let Some((ref mut ev, ref mut cores)) = self.open_ev.get_mut(label) {
+            cores.push(g.cores);
             if cores.len() % 12 == 0 {
                 let avg = cores.iter().sum::<f64>() / (cores.len() as f64);
                 let title = format!(
-                    "{} used {:.1} CPU cores in the background for {}",
-                    s.name,
+                    "{} used {:.1} CPU cores in the background for {}{}",
+                    g.name,
                     avg,
-                    fmt_duration(now - ev.ts_start)
+                    fmt_duration(now - ev.ts_start),
+                    of_processes(g.processes)
                 );
-                let details = json!({ "avg_cores": (avg * 100.0).round() / 100.0 });
+                let details = json!({
+                    "avg_cores": (avg * 100.0).round() / 100.0,
+                    "pid": g.pid,
+                    "processes": g.processes,
+                });
                 ctx.with_events(|es| es.update(ev, now, Some(&title), None, Some(details), false));
             }
         }
     }
 
     pub fn close_open(&mut self, ctx: &mut impl MonitorContext, ts: f64) {
-        let keys: Vec<ProcKey> = self.open_ev.keys().copied().collect();
-        for k in keys {
-            self.close_key(ctx, k, ts, "system sleep");
+        for label in self.open_ev.keys().cloned().collect::<Vec<_>>() {
+            self.close_label(ctx, &label, ts, "system sleep");
         }
+        self.hist.clear();
     }
 
-    fn close_key(&mut self, ctx: &mut impl MonitorContext, key: ProcKey, now: f64, why: &str) {
-        if let Some((mut ev, cores)) = self.open_ev.remove(&key) {
-            let avg = if cores.is_empty() {
-                0.0
-            } else {
-                cores.iter().sum::<f64>() / (cores.len() as f64)
-            };
-            let proc_name = ev
-                .details
-                .get("process")
-                .and_then(|v| v.as_str())
-                .unwrap_or("process")
-                .to_string();
-            let title = format!(
-                "{} used {:.1} CPU cores in the background for {}",
-                proc_name,
-                avg,
-                fmt_duration(now - ev.ts_start)
-            );
-            let details = json!({
-                "avg_cores": (avg * 100.0).round() / 100.0,
-                "ended": why,
-            });
-            ctx.with_events(|es| es.close(&mut ev, now, Some(&title), None, Some(details)));
-            self.cooldown.insert(key, now + Self::COOLDOWN_SEC);
-        }
+    fn close_label(&mut self, ctx: &mut impl MonitorContext, label: &str, now: f64, why: &str) {
+        let Some((mut ev, cores)) = self.open_ev.remove(label) else {
+            return;
+        };
+        let avg = cores.iter().sum::<f64>() / (cores.len().max(1) as f64);
+        let title = format!(
+            "{} used {:.1} CPU cores in the background for {}{}",
+            ev.details["process"].as_str().unwrap_or(label),
+            avg,
+            fmt_duration(now - ev.ts_start),
+            of_processes(ev.details["processes"].as_u64().unwrap_or(1) as usize)
+        );
+        let details = json!({
+            "avg_cores": (avg * 100.0).round() / 100.0,
+            "ended": why,
+        });
+        ctx.with_events(|es| es.close(&mut ev, now, Some(&title), None, Some(details)));
+        self.cooldown
+            .insert(label.to_string(), now + Self::COOLDOWN_SEC);
+    }
+}
+
+/// `" (8 processes)"`, or nothing for a single one.
+fn of_processes(n: usize) -> String {
+    if n > 1 {
+        format!(" ({} processes)", n)
+    } else {
+        String::new()
     }
 }
 
 // ── 8. Leaks (Memory & Handle OLS Linear Regression) ──────────────────────
 
-const NOT_MEMORY_LEAKS: [&str; 6] = [
+const NOT_MEMORY_LEAKS: [&str; 7] = [
     "memory compression",
+    "memcompression",
     "registry",
     "system",
     "secure system",
@@ -1708,6 +1770,18 @@ impl SystemCrash {
                 fmt_duration(crash_ts - latest.ts)
             ));
         }
+        if let Some(e) = pre
+            .events_before
+            .iter()
+            .rev()
+            .find(|e| e.kind == "device_error")
+        {
+            factors.push("device_error_before");
+            reasons.push(format!(
+                "Windows logged device errors just before: {}",
+                e.title
+            ));
+        }
         if pre
             .events_before
             .iter()
@@ -1885,7 +1959,7 @@ impl SystemCrash {
     }
 }
 
-/// Bundle of all 10 detectors for the live engine.
+/// All detectors of the live monitor.
 pub struct RuleEngine {
     pub anomaly: AnomalyEpisodes,
     pub mem_pressure: MemoryPressure,
@@ -1897,6 +1971,7 @@ pub struct RuleEngine {
     pub ui_freeze: UiFreeze,
     pub bg_cpu: BackgroundCpu,
     pub leaks: Leaks,
+    pub device_errors: DeviceErrors,
     pub system_crash: SystemCrash,
 }
 
@@ -1913,6 +1988,7 @@ impl RuleEngine {
             ui_freeze: UiFreeze::new(),
             bg_cpu: BackgroundCpu::new(),
             leaks: Leaks::new(recent_leak_events),
+            device_errors: DeviceErrors::default(),
             system_crash: SystemCrash,
         }
     }
@@ -1976,6 +2052,17 @@ impl RuleEngine {
         self.ports.on_usage(ctx, usage, refusals, now);
     }
 
+    /// To be called regularly, also without new errors: an event ends some time after the last.
+    pub fn on_device_errors(
+        &mut self,
+        ctx: &mut impl MonitorContext,
+        errors: &[DeviceError],
+        now: f64,
+    ) {
+        self.ui_freeze.on_device_errors(errors);
+        self.device_errors.on_errors(ctx, errors, now);
+    }
+
     pub fn on_freezes(
         &mut self,
         ctx: &mut impl MonitorContext,
@@ -1994,6 +2081,8 @@ pub fn summarize_rates(s: &MetricMap) -> String {
         "absent".to_string()
     } else if gpu_awake < 0.5 {
         "asleep".to_string()
+    } else if !get_metric(s, "gpu_util_pct").is_finite() {
+        "on, but its driver does not answer".to_string()
     } else {
         format!(
             "{:.0}% @ {:.0}°C, {:.0} W",
@@ -2031,11 +2120,13 @@ pub fn summarize_rates(s: &MetricMap) -> String {
     let cpu_mhz = get_metric(s, "cpu_mhz");
     let cpu_max_mhz = get_metric(s, "cpu_max_mhz");
     let cpu_lim_mhz = get_metric(s, "cpu_mhz_limit");
+    // Many laptops always report a limit a little below the base clock.
+    const CAP_SHOWN_BELOW: f64 = 0.85;
     let freq_str = if cpu_mhz.is_finite() && cpu_mhz > 0.0 {
         if cpu_max_mhz.is_finite()
             && cpu_lim_mhz.is_finite()
             && cpu_max_mhz > 0.0
-            && cpu_lim_mhz < cpu_max_mhz * 0.92
+            && cpu_lim_mhz < cpu_max_mhz * CAP_SHOWN_BELOW
         {
             format!(
                 " @ {:.2} GHz [cap {:.2}]",
@@ -2062,10 +2153,10 @@ pub fn summarize_rates(s: &MetricMap) -> String {
         get_metric_or(s, "ram_pct", 0.0),
         get_metric_or(s, "commit_pct", 0.0),
         hf_str,
-        fmt_bytes(get_metric_or(s, "disk_read_bps", 0.0), true),
-        fmt_bytes(get_metric_or(s, "disk_write_bps", 0.0), true),
-        fmt_bytes(get_metric_or(s, "net_recv_bps", 0.0), true),
-        fmt_bytes(get_metric_or(s, "net_sent_bps", 0.0), true),
+        fmt_bytes(get_metric(s, "disk_read_bps"), true),
+        fmt_bytes(get_metric(s, "disk_write_bps"), true),
+        fmt_bytes(get_metric(s, "net_recv_bps"), true),
+        fmt_bytes(get_metric(s, "net_sent_bps"), true),
         gpu,
         pwr
     )
