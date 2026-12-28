@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -91,6 +93,14 @@ jobs:
           }
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText((Join-Path $distAbs "SHA256SUMS.txt"), (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
+      # Lets users check where a file comes from: `gh attestation verify FILE --repo ...`
+      - name: Attest the origin of the files
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.exe
 
       - name: Create or update GitHub Release
         shell: pwsh
