@@ -18,7 +18,8 @@
 # user_idle_after_sec = 300.0
 
 # The discrete GPU is only queried while Windows reports it as powered on, so that the
-# monitor never wakes it up.
+# monitor never wakes it up. If Windows does not say whether it is on, a GPU that did not answer
+# is asked again after gpu_poll_when_asleep_sec.
 # gpu_poll_when_awake_sec = 2.0
 # gpu_poll_when_asleep_sec = 60.0
 
@@ -47,7 +48,8 @@
 
 # --- Fixed limits -----------------------------------------------------------------------
 
-# Memory: physical RAM or commit charge above these levels for memory_sustain_sec.
+# Memory: physical RAM or commit charge above these levels for memory_sustain_sec. With a commit
+# charge of 97 % or more, programs may fail at any moment, and 10 s are enough.
 # ram_high_pct = 92.0
 # commit_high_pct = 90.0
 # memory_sustain_sec = 60.0
@@ -100,7 +102,8 @@
 # reading their command line.
 # cmdline_attribution = true
 
-# A process you are not using that averages this many logical cores for this long.
+# A program you are not using that averages this many logical cores for this long. Processes
+# with the same name count together.
 # background_cpu_cores = 1.5
 # background_cpu_sustain_sec = 600.0
 

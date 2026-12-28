@@ -1,6 +1,62 @@
 # Changelog
 
-## 4.3.0 (unreleased)
+## 4.4.0 (2026-12-28)
+
+### Added
+
+- `device_error` events: errors of disks, file systems, graphics cards, network adapters and
+  other hardware that Windows logs. They are also named as the cause of a freeze and listed with
+  a crash.
+- The GPU load of each program. Events name the programs that keep the GPU busy, not everything
+  that has a window open.
+- `resmon status` tells when the monitor runs but does not respond, and shows gaps in the
+  recording.
+- Advice on the size of the page file if programs run out of memory while RAM is free.
+- Release files can be traced back to the build in this repository with
+  `gh attestation verify`.
+
+### Changed
+
+- Memory that is nearly used up (97 % of what Windows can hand out) is reported after 10 seconds
+  instead of a minute.
+- `background_cpu` counts processes with the same name together, so that many small workers are
+  noticed too.
+- A single refused network port while nearly all are free is a warning, not a critical event, and
+  no longer blames a program that had nothing to do with it.
+- More programs are named by what they run: worker processes of Python, npm scripts, Java, .NET,
+  WebView2 and browsers that are controlled by a script.
+- `resmon ask` says so if nothing was recorded about the subject of a question. It used to explain
+  an unrelated event.
+- `resmon diagnose` reports HEALTHY if it only found harmless things.
+- Whether the GPU is on comes from Windows instead of the driver. The drivers of the GPU and of
+  the network adapters are asked on threads of their own.
+- The model is trained on at most four threads with low priority, not on all processors.
+- `events.jsonl` is renamed to `events.jsonl.1` at 10 MB, and a new file is started.
+
+### Fixed
+
+- While the CPU was fully loaded, the monitor recorded nothing for up to a minute and a half, and
+  took that for sleep.
+- Impossible readings after such a gap: more than 100 % of a core, network traffic in GB/s.
+- The CPU clock was always the nominal one. It is now the real one.
+- The monitor never ran in efficiency mode.
+- The same freeze could be recorded twice.
+- Memory and GPU events described the moment after the problem instead of its peak.
+- With `sample_interval_sec` above 2, no model was learned.
+- The total of an upload was too low after missing samples.
+- Windows opened from the tray menu ignored the settings file given with `-c`.
+- The tray icon woke the processor ten times a second.
+- Readings were "higher than 100.00% of history".
+- `resmon status` could take another program for the monitor, and always showed a limited clock on
+  some laptops.
+- `resmon status` and the dashboard showed readings that are not available as 0.
+- `resmon explain` gave the wrong advice for refused network ports and for programs that did not
+  get a processor.
+- Control characters in window titles and script names reached the terminal.
+
+## 4.3.0
+
+Not released separately; everything below is part of 4.4.0.
 
 ### Added
 

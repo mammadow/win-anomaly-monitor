@@ -5,8 +5,8 @@ binaries are not signed by a commercial certificate authority, though, and some 
 looks unusual to a behavioural scanner such as Bitdefender Advanced Threat Defense:
 
 - `resmonw.exe` has no window and usually starts at logon from `shell:startup`.
-- It reads the command line of script hosts (`python.exe`, `node.exe`, `pwsh.exe`, ...) to name
-  the script they run.
+- It reads the command line of script hosts and similar programs (`python.exe`, `node.exe`,
+  `pwsh.exe`, `java.exe`, `msedgewebview2.exe`, ...) to name what they run.
 - It sends an empty message (`WM_NULL`) to the foreground window and the taskbar every 250 ms to
   measure how quickly they answer.
 - When a window hangs, it reads the hanging thread's call stack, for which it opens that process
@@ -43,6 +43,13 @@ Before adding an exclusion, compare the file with the checksum in `SHA256SUMS.tx
 Get-FileHash .\resmonw.exe -Algorithm SHA256
 ```
 
+From version 4.4.0 on, the [GitHub CLI](https://cli.github.com) can also tell whether a file was
+built from this repository:
+
+```powershell
+gh attestation verify .\resmonw.exe --repo mammadow/win-anomaly-monitor
+```
+
 ## Reporting a false positive
 
 - Bitdefender: <https://www.bitdefender.com/en-us/business/submit>
@@ -63,7 +70,8 @@ What a scanner may notice:
    IOCTL_DISK_PERFORMANCE, GetIfTable2, CallNtPowerInformation, nvml.dll from System32), and the
    list of open sockets to notice when Windows runs out of ports (GetExtendedTcpTable).
 3. It opens processes with PROCESS_QUERY_LIMITED_INFORMATION and reads the command line of script
-   hosts to show which script is running.
+   hosts to show which script is running. It reads the errors of devices, blue screens and
+   refused network ports from the System event log.
 4. It sends WM_NULL with SendMessageTimeoutW to detect windows that do not respond, and reads the
    stack of a thread that hangs (PROCESS_VM_READ, dbghelp.dll from System32). It never writes to
    another process, suspends it or injects code.

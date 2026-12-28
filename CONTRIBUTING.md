@@ -39,8 +39,13 @@ cd legacy; pip install -r requirements.txt pytest; python -m pytest tests
   Tests use temporary directories and must not depend on the machine they run on.
 - **Stay cheap.** The monitor runs all day. No child processes, no polling faster than needed, and
   nothing slow on the 1 Hz thread.
+- **Do not wait for drivers.** A call that a driver answers (NVML, the counters of network
+  adapters) can take seconds while the PC is busy, which is when the samples matter most. Give it
+  a thread of its own, as in `gpu.rs` and `network.rs`.
 - **Do not wake the GPU.** Check its power state before any NVML call. Querying an Optimus GPU
   that is asleep wakes it, which costs battery and can stall the desktop.
+- **Unknown is not zero.** A reading that failed is NaN, and a rule must not take it for a calm
+  moment.
 - **Keep old data readable.** `metrics.db`, `events.jsonl` and `config.toml` of earlier versions
   must keep working. New settings go into `config.example.toml` with their default; a test
   compares the two.
