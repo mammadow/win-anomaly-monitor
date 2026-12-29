@@ -5,7 +5,7 @@ use crate::config::{load_config_with_warnings, locate_config, MonitorConfig};
 use crate::diagnostics::{
     ask_question, audit_system_health, build_event_context, explain_event, SYSTEM_PROMPT,
 };
-use crate::engine::{is_monitor_process, read_state_file, InstanceLock, Monitor};
+use crate::engine::{read_state_file, InstanceLock, Monitor};
 use crate::events::fmt_duration;
 use crate::logfile;
 use crate::replay::tune_grid;
@@ -413,10 +413,10 @@ pub fn cmd_update(cfg: &MonitorConfig, check_only: bool, yes: bool) -> i32 {
 }
 
 /// PID of the monitor that uses this data folder, if there is one.
-fn running_monitor(cfg: &MonitorConfig) -> Option<u32> {
+pub fn running_monitor(cfg: &MonitorConfig) -> Option<u32> {
     let state = read_state_file(&cfg.state_path())?;
     let pid = u32::try_from(state["pid"].as_u64()?).ok()?;
-    (!state["stopped"].as_bool().unwrap_or(false) && is_monitor_process(pid)).then_some(pid)
+    (!state["stopped"].as_bool().unwrap_or(false) && update::is_own_process(pid)).then_some(pid)
 }
 
 pub fn cmd_status(cfg: &MonitorConfig) -> i32 {
@@ -440,7 +440,7 @@ pub fn cmd_status(cfg: &MonitorConfig) -> i32 {
             && if eng.starts_with("python") {
                 winapi::pid_exists(pid)
             } else {
-                is_monitor_process(pid)
+                update::is_own_process(pid)
             };
         let monitor = if !running {
             format!("STOPPED (last update {} ago)", fmt_duration(age))

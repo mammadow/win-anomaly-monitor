@@ -11,6 +11,7 @@
 
 use crate::engine::read_state_file;
 use crate::logfile;
+use crate::winapi;
 use serde_json::Value;
 use std::ffi::{c_void, OsString};
 use std::fs;
@@ -381,6 +382,23 @@ pub fn was_replaced(dir: &Path) -> bool {
     PROGRAMS.iter().any(|name| backup(dir, name).exists())
 }
 
+/// Whether process `pid` is one of the programs, also after an update has renamed its file.
+pub fn is_own_process(pid: u32) -> bool {
+    winapi::process_image_name(pid).is_some_and(|file| {
+        let file = file.to_ascii_lowercase();
+        PROGRAMS
+            .iter()
+            .any(|name| file == *name || is_previous(&file, name))
+    })
+}
+
+/// Whether `file` is a previous `name` that an update has moved out of the way.
+fn is_previous(file: &str, name: &str) -> bool {
+    file.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(".old"))
+        .is_some_and(|stamp| stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Delete what an update left behind. Files that are still in use stay for the next time.
 pub fn clean_up(dir: &Path) {
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
@@ -389,8 +407,7 @@ pub fn clean_up(dir: &Path) {
         let ours = PROGRAMS
             .iter()
             .chain([&EXAMPLE_CONFIG])
-            .filter_map(|name| file.strip_prefix(name)?.strip_prefix(".old"))
-            .any(|stamp| stamp.bytes().all(|b| b.is_ascii_digit()));
+            .any(|name| is_previous(&file, name));
         if ours {
             let _ = fs::remove_file(entry.path());
         }

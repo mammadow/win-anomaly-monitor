@@ -107,7 +107,7 @@ impl InstanceLock {
 }
 
 /// `true` if `pid` is a running `resmon.exe` / `resmonw.exe`.
-pub(crate) fn is_monitor_process(pid: u32) -> bool {
+fn is_monitor_process(pid: u32) -> bool {
     winapi::process_image_name(pid).is_some_and(|n| {
         matches!(
             n.to_ascii_lowercase().as_str(),

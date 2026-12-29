@@ -1,5 +1,7 @@
 //! The updater: which release is accepted, and that replacing the files is safe.
 
+use resmon::cli::running_monitor;
+use resmon::config::MonitorConfig;
 use resmon::storage::Storage;
 use resmon::update::{
     clean_up, expected_hash, roll_back, sha256_hex, swap, wait_until_running, was_replaced,
@@ -179,6 +181,38 @@ fn a_running_program_is_replaced_and_cleaned_up_later() {
 }
 
 // ── Restart ──────────────────────────────────────────────────────────────
+
+/// `resmon update` first replaces the files and then has the monitor restart. In 4.4.0 it no
+/// longer found the monitor, whose file has another name by then, and left the old version running.
+#[test]
+fn the_monitor_is_found_after_its_file_was_replaced() {
+    let dir = TempDir::new("update_find");
+    let exe = dir.0.join("resmonw.exe");
+    copy_system_program("PING.EXE", &exe);
+    let mut monitor = Command::new(&exe)
+        .args(["-n", "60", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = monitor.id();
+    let state = json!({"pid": pid, "stopped": false});
+    dir.write("state.json", &state.to_string());
+    let cfg = MonitorConfig {
+        data_dir: dir.0.clone(),
+        ..MonitorConfig::default()
+    };
+
+    let mut found = vec![running_monitor(&cfg)];
+    // Twice, so that the file still in use has to make room a second time.
+    for text in ["first", "second"] {
+        dir.write("new/resmonw.exe", text);
+        swap(&dir.0.join("new"), &dir.0, &["resmonw.exe"]).unwrap();
+        found.push(running_monitor(&cfg));
+    }
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    assert_eq!(found, [Some(pid); 3]);
+}
 
 #[test]
 fn a_new_version_that_ends_at_once_is_noticed() {

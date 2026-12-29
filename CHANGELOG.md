@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.4.2 (2026-12-29)
+
+### Fixed
+
+- `resmon update` installed the new version but did not find the running monitor, so the previous
+  version kept running until the monitor was started again. Updates from the tray menu and automatic
+  updates were not affected.
+
 ## 4.4.1 (2026-12-29)
 
 ### Fixed
