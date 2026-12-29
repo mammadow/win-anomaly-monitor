@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.4.1 (2026-12-29)
+
+### Fixed
+
+- After an update had restarted the monitor, the dashboard opened from the tray menu stayed empty and
+  "Explain Latest Event" closed at once.
+
 ## 4.4.0 (2026-12-28)
 
 ### Added

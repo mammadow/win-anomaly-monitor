@@ -6,7 +6,7 @@ use crate::sampler::mono_now;
 use crate::update;
 use crate::winapi::{self, BOOL, DWORD, HANDLE, HWND};
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -23,7 +23,6 @@ const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
-const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 const NIM_ADD: DWORD = 0x00000000;
 const NIM_MODIFY: DWORD = 0x00000001;
@@ -616,15 +615,21 @@ pub fn use_config(path: &Path) {
 }
 
 fn spawn_cli_window(args: &[&str]) {
-    use std::os::windows::process::CommandExt;
     let Some(exe) = resolve_cli_exe() else {
         return;
     };
-    let mut cmd = std::process::Command::new(&exe);
+    let mut all: Vec<&OsStr> = Vec::new();
     if let Some(config) = CONFIG_ARG.get() {
-        cmd.arg("--config").arg(config);
+        all.extend([OsStr::new("--config"), config.as_os_str()]);
     }
-    let _ = cmd.args(args).creation_flags(CREATE_NEW_CONSOLE).spawn();
+    all.extend(args.iter().map(OsStr::new));
+    if let Err(e) = winapi::start_in_own_window(&exe, &all, true) {
+        show_balloon_notification(
+            "resmon",
+            &format!("The window could not be opened: {}", e),
+            "warning",
+        );
+    }
 }
 
 struct TrayBalloon {

@@ -4,9 +4,10 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,6 +28,10 @@ const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC0000004u32 as i32;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const PROCESS_COMMAND_LINE_INFORMATION: ULONG = 60;
+
+const CREATE_NEW_CONSOLE: DWORD = 0x0000_0010;
+const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+const SW_HIDE: u16 = 0;
 
 const WM_NULL: u32 = 0x0000;
 const SMTO_BLOCK: u32 = 0x0001;
@@ -262,6 +267,36 @@ struct MIB_IF_TABLE2 {
     Table: [MIB_IF_ROW2; 1],
 }
 
+#[repr(C)]
+struct STARTUPINFOW {
+    cb: DWORD,
+    lpReserved: *mut u16,
+    lpDesktop: *mut u16,
+    lpTitle: *mut u16,
+    dwX: DWORD,
+    dwY: DWORD,
+    dwXSize: DWORD,
+    dwYSize: DWORD,
+    dwXCountChars: DWORD,
+    dwYCountChars: DWORD,
+    dwFillAttribute: DWORD,
+    dwFlags: DWORD,
+    wShowWindow: u16,
+    cbReserved2: u16,
+    lpReserved2: *mut u8,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
+}
+
+#[repr(C)]
+struct PROCESS_INFORMATION {
+    hProcess: HANDLE,
+    hThread: HANDLE,
+    dwProcessId: DWORD,
+    dwThreadId: DWORD,
+}
+
 #[link(name = "ntdll")]
 extern "system" {
     fn NtQuerySystemInformation(
@@ -319,6 +354,18 @@ extern "system" {
     ) -> BOOL;
     fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
     fn SetDefaultDllDirectories(DirectoryFlags: DWORD) -> BOOL;
+    fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *const core::ffi::c_void,
+        lpThreadAttributes: *const core::ffi::c_void,
+        bInheritHandles: BOOL,
+        dwCreationFlags: DWORD,
+        lpEnvironment: *const core::ffi::c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
 }
 
 #[link(name = "psapi")]
@@ -1161,6 +1208,69 @@ pub fn pid_exists(pid: u32) -> bool {
 /// Current process ID.
 pub fn current_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
+}
+
+/// Start a console program in a window of its own, which is also its input and output.
+///
+/// `std::process::Command` passes on the input and output of this process instead, if it has any.
+/// A monitor that was started by an update has `NUL`, and the window would stay empty.
+pub fn start_in_own_window(program: &Path, args: &[&OsStr], visible: bool) -> std::io::Result<()> {
+    let path: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+    let mut command_line = command_line(program.as_os_str(), args);
+    let mut startup: STARTUPINFOW = unsafe { zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as DWORD;
+    if !visible {
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+    }
+    let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
+    unsafe {
+        if CreateProcessW(
+            path.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
+/// Command line that `program` splits into exactly these arguments again (the rules of
+/// `CommandLineToArgvW`), with the final zero.
+fn command_line(program: &OsStr, args: &[&OsStr]) -> Vec<u16> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut line = Vec::new();
+    for part in std::iter::once(&program).chain(args) {
+        if !line.is_empty() {
+            line.push(u16::from(b' '));
+        }
+        line.push(QUOTE);
+        let mut backslashes = 0;
+        for c in part.encode_wide() {
+            if c == QUOTE {
+                // Backslashes in front of a quote count half, and the quote needs one as well.
+                line.resize(line.len() + backslashes + 1, BACKSLASH);
+            }
+            backslashes = if c == BACKSLASH { backslashes + 1 } else { 0 };
+            line.push(c);
+        }
+        line.resize(line.len() + backslashes, BACKSLASH);
+        line.push(QUOTE);
+    }
+    line.push(0);
+    line
 }
 
 /// Send `WM_NULL` to `hwnd` with `SMTO_BLOCK`.

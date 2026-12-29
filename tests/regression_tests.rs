@@ -19,9 +19,14 @@ use resmon::rules::{
 };
 use resmon::sampler::{clock_pct, unix_now, CpuLoad};
 use resmon::storage::{EventRecord, Storage};
-use resmon::winapi::{ClockTicks, CoreTickTimes, NetCounters};
+use resmon::winapi::{start_in_own_window, ClockTicks, CoreTickTimes, NetCounters};
 use serde_json::json;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const MB: f64 = 1_048_576.0;
 
@@ -535,6 +540,70 @@ fn instance_lock_is_exclusive_and_survives_stale_pids() {
     first.release();
     assert!(!path.exists());
     second.acquire().expect("free again after release");
+}
+
+// ── Windows opened from the tray menu ────────────────────────────────────
+
+/// After an update the monitor has `NUL` as its input and output. The windows that it opened got
+/// the same: the dashboard stayed empty, and the one that waits for Enter closed at once.
+#[test]
+fn a_window_opened_by_the_monitor_has_its_own_screen() {
+    const NAME: &str = "a_window_opened_by_the_monitor_has_its_own_screen";
+    const PART: &str = "RESMON_TEST_PART";
+    const RESULT: &str = "RESMON_TEST_RESULT";
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let arguments = [
+        "--exact",
+        NAME,
+        r"C:\with space\",
+        r#"a "quoted\" word"#,
+        "",
+    ];
+
+    // This program starts itself again to be the monitor, and that one again to be the window.
+    let this = std::env::current_exe().unwrap();
+    match std::env::var(PART).as_deref() {
+        Err(_) => {
+            let dir = TempDir::new("own_window");
+            let result = dir.0.join("result.txt");
+            let monitor = Command::new(&this)
+                .args(["--exact", NAME])
+                .env(PART, "monitor")
+                .env(RESULT, &result)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(DETACHED_PROCESS)
+                .status()
+                .unwrap();
+            assert!(monitor.success());
+
+            let started = Instant::now();
+            let mut seen = String::new();
+            while seen.is_empty() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+                seen = std::fs::read_to_string(&result).unwrap_or_default();
+            }
+            assert_eq!(seen, "text appears: true, keyboard: true, arguments: true");
+        }
+        Ok("monitor") => {
+            std::env::set_var(PART, "window");
+            start_in_own_window(&this, &arguments.map(OsStr::new), false).unwrap();
+        }
+        Ok(_) => {
+            let row = || crossterm::cursor::position().unwrap().1;
+            let before = row();
+            // The test framework would hold back what println! writes.
+            std::io::stdout().write_all(b"one\ntwo\n").unwrap();
+            let seen = format!(
+                "text appears: {}, keyboard: {}, arguments: {}",
+                row() == before + 2,
+                std::io::stdin().is_terminal(),
+                std::env::args().skip(1).eq(arguments),
+            );
+            std::fs::write(std::env::var_os(RESULT).unwrap(), seen).unwrap();
+        }
+    }
 }
 
 // ── Configuration ────────────────────────────────────────────────────────
